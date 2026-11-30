@@ -39,7 +39,7 @@ With Nix, `nix run github:fosskar/sand` runs it, and `packages.<system>.sand` in
   - Age decay is measured from `created_at` (never reset on recall), keeping newer versions ranked above superseded ones.
   - Removed Sediment's access-frequency and trust bonuses, which caused earlier recalls to bias unrelated later queries.
   - Consolidation merges only notes with identical normalized text; similar notes with distinct facts are linked (`RELATED`) rather than deleted.
-- **Better embedding support**: Defaults to **`mdbr-leaf-ir`** (`MongoDB/mdbr-leaf-ir`, 384-dim) for new databases while automatically using the model recorded in `meta` on existing databases; fixes CLS pooling for `bge-small-en-v1.5`, `bge-base-en-v1.5`, and Snowflake Arctic models; verifies SHA-256 hashes and mmaps verified weights zero-copy for fast `hook recall` cold starts.
+- **Better embedding support**: Defaults to **`mdbr-leaf-ir`** (`MongoDB/mdbr-leaf-ir`, 384-dim); atomically re-embeds `sand.db` in place whenever the default or `SAND_EMBEDDING_MODEL` changes; fixes CLS pooling for `bge-small-en-v1.5`, `bge-base-en-v1.5`, and Snowflake Arctic models; verifies SHA-256 hashes and mmaps verified weights zero-copy for fast `hook recall` cold starts.
 - **Dynamic workspace switching (MCP `roots`)**: Automatically follows workspace changes via `roots/list` and `notifications/roots/list_changed`, falling back to the starting directory when a client does not advertise `roots`.
 - **Zero marker directories**: Git repositories derive their project ID from the root commit hash on every start; non-git folders store a UUID in `sand.db`.
 - **Portable JSONL `export` / `import`**: Back up, migrate from pre-SQLite releases, or re-embed your entire store when switching embedding models.
@@ -55,9 +55,9 @@ With Nix, `nix run github:fosskar/sand` runs it, and `packages.<system>.sand` in
   - Removed `SEDIMENT_*` environment variable fallbacks (`SEDIMENT_DB`, `SEDIMENT_EMBEDDING_MODEL`, etc. — use `SAND_*`).
   - Removed the `~/.sediment/data` default directory fallback and `.sediment/config` project ID reader.
 - **Removed `sand compact`**: SQLite reuses pages in place and updates FTS5 synchronously inside transactions, so manual or background fragment compaction is no longer needed.
-- **Model metadata enforcement**: `sand.db` records which `SAND_EMBEDDING_MODEL` created its vectors and refuses to mix incompatible models on the same database without re-importing.
+- **Automatic model migration**: `sand.db` records which `SAND_EMBEDDING_MODEL` created its vectors and atomically re-embeds all items and chunks in place whenever the active model changes.
 
-To bring memories into `sand 1.0` (or switch embedding models), use JSONL import/export:
+To import memories exported from a pre-1.0 store (or back up/restore `sand.db`), use JSONL import/export:
 
 ```bash
 sand export > backup.jsonl
@@ -157,7 +157,7 @@ All commands (except `export`, which always writes JSONL) support `--json` for m
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SAND_DB` | `~/.sand/sand.db` | Override SQLite database path. Useful for ephemeral or isolated storage. |
-| `SAND_EMBEDDING_MODEL` | `mdbr-leaf-ir` *(new DBs)* | Override embedding model (`mdbr-leaf-ir`, `all-MiniLM-L6-v2`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5`, `e5-small-v2`). When unset, existing databases automatically load the model recorded in their metadata. |
+| `SAND_EMBEDDING_MODEL` | `mdbr-leaf-ir` | Override embedding model (`mdbr-leaf-ir`, `all-MiniLM-L6-v2`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5`, `e5-small-v2`). Changing models automatically re-embeds `sand.db` in place. |
 
 Example — use a throwaway database for a task:
 

@@ -12,7 +12,7 @@ use tracing::{debug, info};
 
 use crate::boost_similarity;
 use crate::chunker::{ChunkingConfig, ContentType, chunk_content};
-use crate::embedder::{Embedder, EmbeddingModel};
+use crate::embedder::Embedder;
 use crate::error::{Result, SandError};
 use crate::item::{Chunk, ConflictInfo, Item, SearchResult, StoreResult};
 
@@ -178,41 +178,188 @@ impl Database {
             .map_err(|e| SandError::Database(format!("Failed to read model metadata: {}", e)))
     }
 
-    /// Verify that `model` matches the model recorded in `meta`, or record it if the DB is empty.
-    pub fn ensure_model(&self, model: EmbeddingModel) -> Result<()> {
-        let active = model.name();
-        let active_dim = model.embedding_dim().to_string();
+    /// Ensure the database's vectors match `embedder.model()`.
+    ///
+    /// - If `meta.embedding_model` already matches `embedder.model()`, returns immediately.
+    /// - If the database has no items yet, records `embedding_model` and `embedding_dim`.
+    /// - Otherwise, atomically re-embeds all items and chunks in place inside a single
+    ///   SQLite transaction so upgrading the default model or changing `SAND_EMBEDDING_MODEL`
+    ///   works automatically with zero manual steps.
+    pub fn ensure_model(&mut self, embedder: &Embedder) -> Result<()> {
+        let active = embedder.model().name();
+        let active_dim = embedder.dimension().to_string();
+        let recorded = self.recorded_model()?;
 
-        if let Some(stored) = self.recorded_model()? {
-            if stored != active {
-                let count: i64 = self
-                    .conn
-                    .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
-                    .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
-                if count > 0 {
-                    return Err(SandError::Database(format!(
-                        "Database was indexed with embedding model '{stored}', \
-                         but active model is '{active}'. Set SAND_EMBEDDING_MODEL={stored}, \
-                         or re-embed via `sand export` and `sand import` into a fresh database."
-                    )));
+        if recorded.as_deref() == Some(active) {
+            return Ok(());
+        }
+
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
+
+        if count == 0 {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?1)",
+                    [active],
+                )
+                .map_err(|e| {
+                    SandError::Database(format!("Failed to write model metadata: {}", e))
+                })?;
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_dim', ?1)",
+                    [&active_dim],
+                )
+                .map_err(|e| SandError::Database(format!("Failed to write dim metadata: {}", e)))?;
+            return Ok(());
+        }
+
+        self.reembed_all_in_place(embedder, recorded.as_deref())
+    }
+
+    /// Re-embed every item and chunk in place inside a single `IMMEDIATE` transaction.
+    /// If interrupted or an error occurs, SQLite rolls back cleanly with no mixed vectors.
+    fn reembed_all_in_place(
+        &mut self,
+        embedder: &Embedder,
+        previous_model: Option<&str>,
+    ) -> Result<()> {
+        let active = embedder.model().name();
+        let active_dim = embedder.dimension().to_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| {
+                SandError::Database(format!("Failed to start re-embed transaction: {}", e))
+            })?;
+
+        let raw_items: Vec<(String, String)> =
+            {
+                let mut stmt = tx
+                    .prepare("SELECT id, content FROM items ORDER BY rowid ASC")
+                    .map_err(|e| {
+                        SandError::Database(format!("Failed to read items for re-embed: {}", e))
+                    })?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|e| {
+                        SandError::Database(format!("Failed to read items for re-embed: {}", e))
+                    })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| {
+                        SandError::Database(format!("Failed to read item row: {}", e))
+                    })?);
                 }
-            } else {
-                return Ok(());
+                out
+            };
+
+        info!(
+            "Re-embedding {} items from '{}' to '{}'...",
+            raw_items.len(),
+            previous_model.unwrap_or("unrecorded"),
+            active
+        );
+
+        let flags_and_texts: Vec<(bool, String)> = raw_items
+            .iter()
+            .map(|(_, content)| {
+                let is_chunked = content.chars().count() > CHUNK_THRESHOLD;
+                let text = if is_chunked {
+                    content.chars().take(500).collect()
+                } else {
+                    content.clone()
+                };
+                (is_chunked, text)
+            })
+            .collect();
+
+        let text_refs: Vec<&str> = flags_and_texts.iter().map(|(_, t)| t.as_str()).collect();
+        let mut item_embeddings = Vec::with_capacity(raw_items.len());
+        for batch in text_refs.chunks(EMBEDDING_BATCH_SIZE) {
+            item_embeddings.extend(embedder.embed_document_batch(batch)?);
+        }
+
+        let mut all_chunks = Vec::new();
+        for ((id, content), (is_chunked, _)) in raw_items.iter().zip(flags_and_texts.iter()) {
+            if *is_chunked {
+                all_chunks.extend(build_chunks_for_item(id, content, embedder)?);
             }
         }
 
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?1)",
-                [active],
-            )
-            .map_err(|e| SandError::Database(format!("Failed to write model metadata: {}", e)))?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_dim', ?1)",
-                [&active_dim],
-            )
-            .map_err(|e| SandError::Database(format!("Failed to write dim metadata: {}", e)))?;
+        tx.execute("DELETE FROM chunks", [])
+            .map_err(|e| SandError::Database(format!("Failed to clear old chunks: {}", e)))?;
+
+        {
+            let mut update_stmt = tx
+                .prepare("UPDATE items SET is_chunked = ?1, embedding = ?2 WHERE id = ?3")
+                .map_err(|e| {
+                    SandError::Database(format!("Failed to prepare item update: {}", e))
+                })?;
+            for (((id, _), (is_chunked, _)), emb) in raw_items
+                .iter()
+                .zip(flags_and_texts.iter())
+                .zip(item_embeddings.iter())
+            {
+                let emb_bytes = embedding_to_bytes(emb);
+                update_stmt
+                    .execute(params![*is_chunked as i32, emb_bytes, id])
+                    .map_err(|e| {
+                        SandError::Database(format!("Failed to update item embedding: {}", e))
+                    })?;
+            }
+        }
+
+        if !all_chunks.is_empty() {
+            let mut chunk_stmt = tx
+                .prepare(
+                    "INSERT INTO chunks (id, item_id, chunk_index, content, context, embedding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| {
+                    SandError::Database(format!("Failed to prepare chunk insert: {}", e))
+                })?;
+            for chunk in &all_chunks {
+                let c_bytes = embedding_to_bytes(&chunk.embedding);
+                chunk_stmt
+                    .execute(params![
+                        chunk.id,
+                        chunk.item_id,
+                        chunk.chunk_index as i64,
+                        chunk.content,
+                        chunk.context,
+                        c_bytes,
+                    ])
+                    .map_err(|e| SandError::Database(format!("Failed to store chunk: {}", e)))?;
+            }
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?1)",
+            [active],
+        )
+        .map_err(|e| SandError::Database(format!("Failed to write model metadata: {}", e)))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_dim', ?1)",
+            [&active_dim],
+        )
+        .map_err(|e| SandError::Database(format!("Failed to write dim metadata: {}", e)))?;
+
+        tx.commit()
+            .map_err(|e| SandError::Database(format!("Failed to commit re-embedding: {}", e)))?;
+
+        self.cache = None;
+        self.cache_dirty = true;
+        info!(
+            "Re-embedding complete: {} items ({} chunks) now indexed with '{}'",
+            raw_items.len(),
+            all_chunks.len(),
+            active
+        );
         Ok(())
     }
 
@@ -224,7 +371,7 @@ impl Database {
     /// Returns a `StoreResult` with the new item ID and any potential conflicts
     /// (items with cosine similarity >= 0.85).
     pub fn store_item(&mut self, mut item: Item, embedder: &Embedder) -> Result<StoreResult> {
-        self.ensure_model(embedder.model())?;
+        self.ensure_model(embedder)?;
 
         let should_chunk = item.content.chars().count() > CHUNK_THRESHOLD;
         item.is_chunked = should_chunk;
@@ -233,45 +380,7 @@ impl Database {
         item.embedding = embedder.embed_document(&embedding_text)?;
 
         let chunks = if should_chunk {
-            let content_type = detect_content_type(&item.content);
-            let config = ChunkingConfig::default();
-            let mut chunk_results = chunk_content(&item.content, content_type, &config);
-
-            if chunk_results.len() > MAX_CHUNKS_PER_ITEM {
-                tracing::warn!(
-                    "Chunk count {} exceeds limit {}, truncating",
-                    chunk_results.len(),
-                    MAX_CHUNKS_PER_ITEM
-                );
-                chunk_results.truncate(MAX_CHUNKS_PER_ITEM);
-            }
-
-            // Prepend chunk context (e.g. header path / function signature) when embedding
-            // so contextual structure improves chunk retrieval.
-            let embed_texts: Vec<String> = chunk_results
-                .iter()
-                .map(|cr| match &cr.context {
-                    Some(ctx) if !ctx.is_empty() => format!("{ctx}\n{}", cr.content),
-                    _ => cr.content.clone(),
-                })
-                .collect();
-            let refs: Vec<&str> = embed_texts.iter().map(String::as_str).collect();
-
-            let mut all_embeddings = Vec::with_capacity(refs.len());
-            for batch in refs.chunks(EMBEDDING_BATCH_SIZE) {
-                all_embeddings.extend(embedder.embed_document_batch(batch)?);
-            }
-
-            let mut built = Vec::with_capacity(chunk_results.len());
-            for (i, (cr, emb)) in chunk_results.into_iter().zip(all_embeddings).enumerate() {
-                let mut chunk = Chunk::new(&item.id, i, cr.content);
-                if let Some(ctx) = cr.context {
-                    chunk = chunk.with_context(ctx);
-                }
-                chunk.embedding = emb;
-                built.push(chunk);
-            }
-            built
+            build_chunks_for_item(&item.id, &item.content, embedder)?
         } else {
             Vec::new()
         };
@@ -359,7 +468,7 @@ impl Database {
         limit: usize,
         embedder: &Embedder,
     ) -> Result<Vec<SearchResult>> {
-        self.ensure_model(embedder.model())?;
+        self.ensure_model(embedder)?;
         let query_embedding = embedder.embed_query(query)?;
         self.search_items_with_embedding(query, &query_embedding, limit)
     }
@@ -1009,6 +1118,47 @@ impl Database {
     }
 }
 
+fn build_chunks_for_item(item_id: &str, content: &str, embedder: &Embedder) -> Result<Vec<Chunk>> {
+    let content_type = detect_content_type(content);
+    let config = ChunkingConfig::default();
+    let mut chunk_results = chunk_content(content, content_type, &config);
+
+    if chunk_results.len() > MAX_CHUNKS_PER_ITEM {
+        tracing::warn!(
+            "Chunk count {} exceeds limit {}, truncating",
+            chunk_results.len(),
+            MAX_CHUNKS_PER_ITEM
+        );
+        chunk_results.truncate(MAX_CHUNKS_PER_ITEM);
+    }
+
+    // Prepend chunk context (header path / code signature) when embedding so structure helps recall.
+    let embed_texts: Vec<String> = chunk_results
+        .iter()
+        .map(|cr| match &cr.context {
+            Some(ctx) if !ctx.is_empty() => format!("{ctx}\n{}", cr.content),
+            _ => cr.content.clone(),
+        })
+        .collect();
+    let refs: Vec<&str> = embed_texts.iter().map(String::as_str).collect();
+
+    let mut all_embeddings = Vec::with_capacity(refs.len());
+    for batch in refs.chunks(EMBEDDING_BATCH_SIZE) {
+        all_embeddings.extend(embedder.embed_document_batch(batch)?);
+    }
+
+    let mut built = Vec::with_capacity(chunk_results.len());
+    for (i, (cr, emb)) in chunk_results.into_iter().zip(all_embeddings).enumerate() {
+        let mut chunk = Chunk::new(item_id, i, cr.content);
+        if let Some(ctx) = cr.context {
+            chunk = chunk.with_context(ctx);
+        }
+        chunk.embedding = emb;
+        built.push(chunk);
+    }
+    Ok(built)
+}
+
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (
@@ -1456,18 +1606,66 @@ mod tests {
     }
 
     #[test]
-    fn test_model_mismatch_is_rejected_when_non_empty() {
+    #[ignore] // requires model download
+    fn test_automatic_in_place_reembedding_across_models_and_dimensions() {
+        use crate::embedder::EmbeddingModel;
+
         let tmp = tempfile::TempDir::new().unwrap();
         let mut db = Database::open(tmp.path().join("sand.db"), None).unwrap();
-        db.ensure_model(EmbeddingModel::AllMiniLmL6V2).unwrap();
 
-        let mut item = Item::new("hello");
-        item.embedding = unit_vec(4, 0);
-        db.insert_item_and_chunks(&item, &[]).unwrap();
+        let minilm = Embedder::with_embedding_model(EmbeddingModel::AllMiniLmL6V2).unwrap();
+        let short_id = db
+            .store_item(
+                Item::new("PostgreSQL pooler PgBouncer runs on port 6432"),
+                &minilm,
+            )
+            .unwrap()
+            .id;
+        let long_markdown = format!(
+            "# Architecture\n\n{}\n\n## Rate Limiting\n\nToken bucket bursts up to 250 requests per tenant.",
+            "Background worker details. ".repeat(60)
+        );
+        let chunked_id = db.store_item(Item::new(long_markdown), &minilm).unwrap().id;
+        assert_eq!(
+            db.recorded_model().unwrap().as_deref(),
+            Some("all-MiniLM-L6-v2")
+        );
+        assert_eq!(
+            db.get_item(&short_id).unwrap().unwrap().embedding.len(),
+            384
+        );
 
-        let err = db.ensure_model(EmbeddingModel::BgeSmallEnV15).unwrap_err();
-        assert!(err.to_string().contains("all-MiniLM-L6-v2"));
-        assert!(err.to_string().contains("bge-small-en-v1.5"));
+        // 1. Querying with default mdbr-leaf-ir (384-dim) automatically re-embeds items & chunks in place!
+        let mdbr = Embedder::with_embedding_model(EmbeddingModel::MdbrLeafIr).unwrap();
+        let hits = db
+            .search_items("which port does PgBouncer use", 5, &mdbr)
+            .unwrap();
+        assert_eq!(hits[0].id, short_id);
+        assert_eq!(
+            db.recorded_model().unwrap().as_deref(),
+            Some("mdbr-leaf-ir")
+        );
+
+        let chunk_hits = db
+            .search_items("burst allowance per tenant", 5, &mdbr)
+            .unwrap();
+        assert_eq!(chunk_hits[0].id, chunked_id);
+        assert!(chunk_hits[0].relevant_excerpt.is_some());
+
+        // 2. Switching to 768-dim bge-base-en-v1.5 re-embeds in place across dimensions!
+        let bge_base = Embedder::with_embedding_model(EmbeddingModel::BgeBaseEnV15).unwrap();
+        let hits_768 = db
+            .search_items("which port does PgBouncer use", 5, &bge_base)
+            .unwrap();
+        assert_eq!(hits_768[0].id, short_id);
+        assert_eq!(
+            db.recorded_model().unwrap().as_deref(),
+            Some("bge-base-en-v1.5")
+        );
+        assert_eq!(
+            db.get_item(&short_id).unwrap().unwrap().embedding.len(),
+            768
+        );
     }
 
     #[test]

@@ -83,7 +83,7 @@ All tables live in one WAL-mode SQLite file:
 - **`src/backend/`** — Synchronous `Backend` trait and `LocalBackend` implementation (keeps a persistent `Database` with a warm in-memory vector cache and an optional `std::thread` background worker for MCP mode)
 - **`src/lib.rs`** — Library root exposing public API, project detection, scope types, and project ID migration
 - **`src/db.rs`** — SQLite storage, in-memory SIMD dot-product vector cache (invalidated via `PRAGMA data_version`), FTS5 BM25 union hybrid search, and CRUD operations
-- **`src/embedder.rs`** — Local embeddings via Candle 0.11 + `ureq` HTTPS model fetcher (SHA-256 verified with `.verified` mtime/size stamps + zero-copy `mmap` loading; reuses existing HuggingFace cache if present; Apple `Accelerate` enabled on macOS). Default model for new databases: `mdbr-leaf-ir` (384-dim); existing databases auto-select their recorded `meta.embedding_model` when `SAND_EMBEDDING_MODEL` is unset
+- **`src/embedder.rs`** — Local embeddings via Candle 0.11 + `ureq` HTTPS model fetcher (SHA-256 verified with `.verified` mtime/size stamps + zero-copy `mmap` loading; reuses existing HuggingFace cache if present; Apple `Accelerate` enabled on macOS). Default model: `mdbr-leaf-ir` (384-dim); changing `SAND_EMBEDDING_MODEL` (or upgrading the default) atomically re-embeds `sand.db` in place
 - **`src/chunker.rs`** — Type-aware content chunking (markdown, code, JSON, YAML, text) with contextual header/signature prefixes
 - **`src/item.rs`** — Unified `Item`, `Chunk`, `SearchResult`, `StoreResult`, and `ConflictInfo` types
 - **`src/graph.rs`** — SQLite graph store (`RELATED`, `SUPERSEDES`, `CO_ACCESSED` edges)
@@ -103,7 +103,7 @@ All tables live in one WAL-mode SQLite file:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SAND_DB` | `~/.sand/sand.db` | Override SQLite database path. Also available as `--db` CLI flag. Useful for isolated storage: `SAND_DB=/tmp/task.db sand store "..."` |
-| `SAND_EMBEDDING_MODEL` | `mdbr-leaf-ir` *(new DBs)* | Override embedding model (when unset, existing DBs auto-load their recorded model). Options: `mdbr-leaf-ir`, `all-MiniLM-L6-v2`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5` (768-dim), `e5-small-v2` |
+| `SAND_EMBEDDING_MODEL` | `mdbr-leaf-ir` | Override embedding model (changing models atomically re-embeds `sand.db` in place). Options: `mdbr-leaf-ir`, `all-MiniLM-L6-v2`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5` (768-dim), `e5-small-v2` |
 | `SAND_FTS_BOOST_MAX`, `SAND_FTS_GAMMA` | `0.12`, `2.0` | Override the BM25 boost parameters (read only in builds with the `bench` feature) |
 
 Priority: `--db` flag > `SAND_DB` > default `~/.sand/sand.db`.
@@ -113,7 +113,7 @@ Priority: `--db` flag > `SAND_DB` > default `~/.sand/sand.db`.
 - **Single SQLite file (`~/.sand/sand.db`)**: Items, chunks, raw `f32` embeddings, FTS5 indexes, graph, consolidation queue, and project IDs all live in one WAL-mode database with native parameterized queries and zero compaction overhead.
 - **Exact SIMD vector search + FTS5 union**: Cosine similarity is computed via unrolled dot products over an in-memory flat `Vec<f32>` cache (checked via `PRAGMA data_version` to detect external CLI writes). Top vector hits and top FTS5 BM25 hits are unioned so exact keyword/symbol matches are never dropped.
 - **Lazy model loading**: `Database::open` loads no neural network; `stats`, `list`, `forget`, and `export` run in <1ms without touching Candle.
-- **Model safety**: `meta` records `embedding_model` and `embedding_dim` on first write and rejects mismatched models until re-imported via `sand export` / `sand import`.
+- **Automatic model migration**: `meta` records `embedding_model` and `embedding_dim`, and `Database::ensure_model` atomically re-embeds all items and chunks in place inside a single SQLite transaction whenever the active model changes (including across 384-dim and 768-dim models).
 - **Correct pooling per model**: Mean pooling for `all-MiniLM-L6-v2`, `mdbr-leaf-ir` (plus Dense 384→768 + Matryoshka truncation to 384), and `e5-small-v2`; CLS pooling for `bge-small-en-v1.5` and `bge-base-en-v1.5`.
 - **Project scoping** (`resolve_project` in `src/lib.rs`): Git repositories derive their project ID from the root commit hash on every start (nothing written). Non-git directories get a UUID in the `projects` table of `sand.db`. When a directory with a stored UUID becomes a git repository, its items and graph nodes migrate to the git ID.
 - **Ranking**: `(cosine similarity + BM25 boost) × 0.875 for cross-project items × freshness` (hyperbolic decay from `created_at`, halved at 30 days).

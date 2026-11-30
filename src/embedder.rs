@@ -215,7 +215,7 @@ impl EmbeddingModel {
         }
     }
 
-    /// Parse from env var or DB metadata value (e.g. `"mdbr-leaf-ir"`, `"all-MiniLM-L6-v2"`).
+    /// Parse from `SAND_EMBEDDING_MODEL` value (e.g. `"mdbr-leaf-ir"`, `"all-MiniLM-L6-v2"`).
     pub fn from_env_str(s: &str) -> Option<Self> {
         match s.trim() {
             "mdbr-leaf-ir" => Some(Self::MdbrLeafIr),
@@ -227,36 +227,6 @@ impl EmbeddingModel {
             "snowflake-arctic-embed-s" => Some(Self::SnowflakeArcticEmbedS),
             _ => None,
         }
-    }
-
-    /// Resolve which model to load given an optional `SAND_EMBEDDING_MODEL` env var
-    /// and an optional model name recorded in an existing database's `meta` table.
-    ///
-    /// Priority:
-    /// 1. Explicit `SAND_EMBEDDING_MODEL` environment variable (errors on unknown name)
-    /// 2. Model recorded in the existing database (`db_model`) so upgrading defaults never
-    ///    breaks existing databases
-    /// 3. `EmbeddingModel::default()` (`mdbr-leaf-ir`) for brand-new databases
-    pub fn resolve_choice(env_override: Option<&str>, db_model: Option<&str>) -> Result<Self> {
-        if let Some(val) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::from_env_str(val).ok_or_else(|| {
-                SandError::ModelLoading(format!(
-                    "Unknown SAND_EMBEDDING_MODEL '{}'. Supported models: {}",
-                    val,
-                    Self::ALL_NAMES
-                ))
-            });
-        }
-        if let Some(recorded) = db_model.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::from_env_str(recorded).ok_or_else(|| {
-                SandError::ModelLoading(format!(
-                    "Database uses unsupported embedding model '{}'. Supported models: {}",
-                    recorded,
-                    Self::ALL_NAMES
-                ))
-            });
-        }
-        Ok(Self::default())
     }
 }
 
@@ -274,18 +244,23 @@ pub struct Embedder {
 }
 
 impl Embedder {
-    /// Create a new embedder when no existing database metadata is present.
+    /// Create a new embedder, downloading the model if necessary.
     ///
-    /// Reads `SAND_EMBEDDING_MODEL`, defaulting to `mdbr-leaf-ir`.
+    /// Reads `SAND_EMBEDDING_MODEL` (defaulting to `mdbr-leaf-ir`); returns an error
+    /// if set to an unrecognized model name.
     pub fn new() -> Result<Self> {
-        Self::for_database(None)
-    }
-
-    /// Create an embedder matching `db_model` (from `sand.db`'s `meta` table) unless
-    /// `SAND_EMBEDDING_MODEL` explicitly overrides it.
-    pub fn for_database(db_model: Option<&str>) -> Result<Self> {
-        let env_val = std::env::var("SAND_EMBEDDING_MODEL").ok();
-        let model = EmbeddingModel::resolve_choice(env_val.as_deref(), db_model)?;
+        let model = match std::env::var("SAND_EMBEDDING_MODEL") {
+            Ok(val) if !val.trim().is_empty() => {
+                EmbeddingModel::from_env_str(&val).ok_or_else(|| {
+                    SandError::ModelLoading(format!(
+                        "Unknown SAND_EMBEDDING_MODEL '{}'. Supported models: {}",
+                        val,
+                        EmbeddingModel::ALL_NAMES
+                    ))
+                })?
+            }
+            _ => EmbeddingModel::default(),
+        };
         Self::with_embedding_model(model)
     }
 
@@ -710,28 +685,6 @@ mod tests {
     #[test]
     fn test_default_model_is_mdbr_leaf_ir() {
         assert_eq!(EmbeddingModel::default(), EmbeddingModel::MdbrLeafIr);
-    }
-
-    #[test]
-    fn test_resolve_choice_auto_selects_recorded_db_model_when_env_unset() {
-        // Brand-new DB with no env var -> MdbrLeafIr default
-        assert_eq!(
-            EmbeddingModel::resolve_choice(None, None).unwrap(),
-            EmbeddingModel::MdbrLeafIr
-        );
-        // Existing 1.0.0 DB created with all-MiniLM-L6-v2 -> automatically uses AllMiniLmL6V2!
-        assert_eq!(
-            EmbeddingModel::resolve_choice(None, Some("all-MiniLM-L6-v2")).unwrap(),
-            EmbeddingModel::AllMiniLmL6V2
-        );
-        // Explicit env var wins over DB recorded model (and DB guard checks compatibility)
-        assert_eq!(
-            EmbeddingModel::resolve_choice(Some("bge-small-en-v1.5"), Some("all-MiniLM-L6-v2"))
-                .unwrap(),
-            EmbeddingModel::BgeSmallEnV15
-        );
-        // Unknown env var errors clearly
-        assert!(EmbeddingModel::resolve_choice(Some("typo-model"), None).is_err());
     }
 
     #[test]

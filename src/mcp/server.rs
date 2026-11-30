@@ -304,7 +304,7 @@ fn handle_initialize(id: Option<Value>) -> Response {
          Environment variables (set before starting the server or CLI):\n\
          - SAND_DB: Override SQLite database path (default: ~/.sand/sand.db). \
          Useful for ephemeral or isolated storage, e.g. SAND_DB=/tmp/task-xyz.db sand store \"...\".\n\
-         - SAND_EMBEDDING_MODEL: Override embedding model (default: mdbr-leaf-ir for new databases; existing databases automatically use the model recorded in their metadata). \
+         - SAND_EMBEDDING_MODEL: Override embedding model (default: mdbr-leaf-ir; changing models automatically re-embeds existing notes in place). \
          Options: {}.\n\n\
          sand is also available as a CLI: sand store, sand recall, sand list, sand forget, sand stats, sand export, sand import. \
          Run `sand --help` for details.",
