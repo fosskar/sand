@@ -60,7 +60,7 @@ nixbot builds the flake `checks`: `package` (build plus the tests that run witho
 
 ## Releases
 
-To release, bump `version` in `Cargo.toml` and `Cargo.lock` on `main`. After the checks pass on that push, the `release-tag` effect in `nix/effects.nix` creates the tag `v<version>` at the pushed commit through the GitHub API, unless the tag exists. The tag push starts `.github/workflows/release.yml` on `ubuntu-22.04`: it fails if the tag does not match `Cargo.toml`, runs `cargo build --release --locked`, and creates the GitHub release with generated notes, `sand-x86_64-linux.tar.gz` (`sand` and `LICENSE`) and `SHA256SUMS`.
+To release, bump `version` in `Cargo.toml` and `Cargo.lock` on `main`. After the checks pass on that push, the `release-tag` effect in `nix/effects.nix` creates the tag `v<version>` at the pushed commit through the GitHub API, unless the tag exists. The tag push starts `.github/workflows/release.yml`: it verifies the tag matches `Cargo.toml`, builds static `musl` Linux (`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`) binaries, and publishes the GitHub release with generated notes, tarballs, and `SHA256SUMS`.
 
 ## Architecture
 
@@ -83,12 +83,12 @@ All tables live in one WAL-mode SQLite file:
 - **`src/backend/`** — Synchronous `Backend` trait and `LocalBackend` implementation (keeps a persistent `Database` with a warm in-memory vector cache and an optional `std::thread` background worker for MCP mode)
 - **`src/lib.rs`** — Library root exposing public API, project detection, scope types, and project ID migration
 - **`src/db.rs`** — SQLite storage, in-memory SIMD dot-product vector cache (invalidated via `PRAGMA data_version`), FTS5 BM25 union hybrid search, and CRUD operations
-- **`src/embedder.rs`** — Local embeddings via Candle 0.11 + `ureq` HTTPS model fetcher (SHA-256 verified before parsing; reuses existing HuggingFace cache if present). Default model: `all-MiniLM-L6-v2` (384-dim)
+- **`src/embedder.rs`** — Local embeddings via Candle 0.11 + `ureq` HTTPS model fetcher (SHA-256 verified with `.verified` mtime/size stamps + zero-copy `mmap` loading; reuses existing HuggingFace cache if present; Apple `Accelerate` enabled on macOS). Default model for new databases: `mdbr-leaf-ir` (384-dim); existing databases auto-select their recorded `meta.embedding_model` when `SAND_EMBEDDING_MODEL` is unset
 - **`src/chunker.rs`** — Type-aware content chunking (markdown, code, JSON, YAML, text) with contextual header/signature prefixes
 - **`src/item.rs`** — Unified `Item`, `Chunk`, `SearchResult`, `StoreResult`, and `ConflictInfo` types
 - **`src/graph.rs`** — SQLite graph store (`RELATED`, `SUPERSEDES`, `CO_ACCESSED` edges)
 - **`src/consolidation.rs`** — Duplicate merging (exact normalized text) and similarity linking
-- **`src/mcp/`** — Synchronous JSON-RPC 2.0 MCP server (`server.rs`), 4 tools (`tools.rs`), protocol types (`protocol.rs`)
+- **`src/mcp/`** — Synchronous JSON-RPC 2.0 MCP server (`server.rs`, including dynamic workspace switching via `roots/list` and `notifications/roots/list_changed`), 4 tools (`tools.rs`), protocol types (`protocol.rs`)
 - **`src/error.rs`** — `SandError` enum
 
 ### Data Flow
@@ -103,7 +103,7 @@ All tables live in one WAL-mode SQLite file:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SAND_DB` | `~/.sand/sand.db` | Override SQLite database path. Also available as `--db` CLI flag. Useful for isolated storage: `SAND_DB=/tmp/task.db sand store "..."` |
-| `SAND_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Override embedding model. Options: `all-MiniLM-L6-v2`, `mdbr-leaf-ir`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5` (768-dim), `e5-small-v2` |
+| `SAND_EMBEDDING_MODEL` | `mdbr-leaf-ir` *(new DBs)* | Override embedding model (when unset, existing DBs auto-load their recorded model). Options: `mdbr-leaf-ir`, `all-MiniLM-L6-v2`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5` (768-dim), `e5-small-v2` |
 | `SAND_FTS_BOOST_MAX`, `SAND_FTS_GAMMA` | `0.12`, `2.0` | Override the BM25 boost parameters (read only in builds with the `bench` feature) |
 
 Priority: `--db` flag > `SAND_DB` > default `~/.sand/sand.db`.

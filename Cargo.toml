@@ -1,6 +1,6 @@
 [package]
 name = "sand"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 repository = "https://github.com/fosskar/sand"
 homepage = "https://github.com/fosskar/sand"
@@ -47,6 +47,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 sha2 = "0.11"
+
+# Hardware AMX matrix acceleration via Apple Accelerate framework on macOS
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11", features = ["accelerate"] }
+candle-nn = { version = "0.11", features = ["accelerate"] }
+candle-transformers = { version = "0.11", features = ["accelerate"] }
 
 [features]
 bench = []

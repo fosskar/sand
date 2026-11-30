@@ -9,14 +9,52 @@ use serde_json::Value;
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const MCP_VERSION: &str = "2025-03-26";
 
-/// JSON-RPC request
+/// Incoming JSON-RPC message on stdio: either a client request/notification (`method` is `Some`)
+/// or a client response to a server-initiated request like `roots/list` (`method` is `None`).
 #[derive(Debug, Deserialize)]
-pub struct Request {
+pub struct IncomingMessage {
     pub jsonrpc: String,
+    #[serde(default)]
     pub id: Option<Value>,
-    pub method: String,
+    #[serde(default)]
+    pub method: Option<String>,
     #[serde(default)]
     pub params: Option<Value>,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+/// Outbound JSON-RPC request sent from server to client (e.g. `roots/list`).
+#[derive(Debug, Serialize)]
+pub struct OutboundRequest {
+    pub jsonrpc: &'static str,
+    pub id: String,
+    pub method: &'static str,
+}
+
+impl OutboundRequest {
+    pub fn new(id: String, method: &'static str) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            method,
+        }
+    }
+}
+
+/// Result payload of a client's response to `roots/list`.
+#[derive(Debug, Deserialize)]
+pub struct ListRootsResult {
+    #[serde(default)]
+    pub roots: Vec<Root>,
+}
+
+/// A workspace root reported by the MCP client.
+#[derive(Debug, Deserialize)]
+pub struct Root {
+    pub uri: String,
 }
 
 /// JSON-RPC response

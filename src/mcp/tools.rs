@@ -290,6 +290,7 @@ fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallToolResult
         return CallToolResult::success("No items found matching your query.");
     }
 
+    let current_pid = backend.project_id();
     let formatted: Vec<Value> = recall_result
         .results
         .iter()
@@ -311,7 +312,7 @@ fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallToolResult
                 obj["relevant_excerpt"] = json!(excerpt);
             }
 
-            if let Some(current_pid) = backend.project_id()
+            if let Some(ref current_pid) = current_pid
                 && let Some(ref item_pid) = r.project_id
                 && item_pid != current_pid
             {
@@ -450,7 +451,7 @@ mod tests {
     use super::*;
 
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use crate::backend::LocalBackend;
 
@@ -465,14 +466,10 @@ mod tests {
 
     fn test_context(dir: &Path, project_id: &str) -> ServerContext<LocalBackend> {
         let embedder = Arc::new(crate::Embedder::new().unwrap());
-        ServerContext {
-            backend: LocalBackend::new(dir.join("sand.db"), Some(project_id.to_string()))
+        ServerContext::new(
+            LocalBackend::new(dir.join("sand.db"), Some(project_id.to_string()))
                 .with_background_work(embedder),
-            rate_limit: Mutex::new(super::super::server::RateLimitState {
-                window_start_ms: 0,
-                count: 0,
-            }),
-        }
+        )
     }
 
     fn store_id(result: &CallToolResult) -> String {

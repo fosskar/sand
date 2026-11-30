@@ -8,19 +8,41 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release, e.g. v0.6.0"
+        description: "Tag to release, e.g. v1.1.0"
         required: true
 
-permissions:
-  contents: write
+permissions: {}
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  release:
-    # the oldest image GitHub offers: the binary needs at least the glibc of the builder
-    runs-on: ubuntu-22.04
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: sand-x86_64-linux.tar.gz
+            musl_cc_var: CC_x86_64_unknown_linux_musl
+            smoke_test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: sand-aarch64-linux.tar.gz
+            musl_cc_var: CC_aarch64_unknown_linux_musl
+            smoke_test: true
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: sand-aarch64-macos.tar.gz
+            musl_cc_var: ""
+            smoke_test: true
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset: sand-x86_64-macos.tar.gz
+            musl_cc_var: ""
+            smoke_test: false
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,19 +56,54 @@ jobs:
             exit 1
           fi
 
+      - name: Install musl toolchain
+        if: matrix.musl_cc_var != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "${{ matrix.musl_cc_var }}=musl-gcc" >>"$GITHUB_ENV"
+
+      - name: Configure Rust target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+
       - name: Build
         run: |
-          cargo build --release --locked --bin sand
-          target/release/sand --version
+          cargo build --release --locked --target "${{ matrix.target }}" --bin sand
+          if [ "${{ matrix.smoke_test }}" = "true" ]; then
+            "target/${{ matrix.target }}/release/sand" --version
+          fi
 
       - name: Package
         run: |
           mkdir dist
-          cp target/release/sand LICENSE dist/
-          tar -C dist -czf sand-x86_64-linux.tar.gz sand LICENSE
-          sha256sum sand-x86_64-linux.tar.gz >SHA256SUMS
+          cp "target/${{ matrix.target }}/release/sand" LICENSE dist/
+          tar -C dist -czf "${{ matrix.asset }}" sand LICENSE
 
-      - name: Publish the release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums and release
         run: |
+          cd artifacts
+          sha256sum sand-*.tar.gz >SHA256SUMS
+          cat SHA256SUMS
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            sand-x86_64-linux.tar.gz SHA256SUMS
+            sand-*.tar.gz SHA256SUMS
