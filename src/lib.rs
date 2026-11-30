@@ -1,16 +1,15 @@
 //! sand: Semantic memory for AI agents
 //!
-//! A local-first, MCP-native vector database for AI agent memory.
+//! A local-first, MCP-native memory engine backed by a single SQLite database.
 //!
 //! ## Features
 //!
-//! - **Embedded storage** - LanceDB-powered, directory-based, no server required
-//! - **Local embeddings** - Uses `all-MiniLM-L6-v2` locally, no API keys needed
-//! - **MCP-native** - 4 tools for seamless LLM integration
+//! - **Single-file SQLite storage** - Vectors, FTS5 BM25, graph, and project IDs in one ACID file
+//! - **Local embeddings** - Runs locally via Candle, no API keys required
+//! - **MCP-native** - 4 tools (`store`, `recall`, `list`, `forget`)
 //! - **Project-aware** - Scoped memories with automatic project detection
-//! - **Auto-chunking** - Long content is automatically chunked for better search
+//! - **Auto-chunking** - Long content is automatically chunked with contextual embeddings
 
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,22 +18,19 @@ use uuid::Uuid;
 pub mod backend;
 pub mod chunker;
 pub mod cli;
-pub mod compaction;
 pub mod consolidation;
 pub mod db;
-pub mod document;
 pub mod embedder;
 pub mod error;
 pub mod graph;
 pub mod item;
 pub mod mcp;
-pub mod retry;
 
 pub use db::Database;
 pub use embedder::Embedder;
 pub use error::{Result, SandError};
 
-/// Scope for storing items
+/// Scope for storing items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StoreScope {
     /// Store in project-local scope (with project_id)
@@ -68,7 +64,7 @@ impl std::fmt::Display for StoreScope {
     }
 }
 
-/// Scope for listing items (recall always searches all with boosting)
+/// Scope for listing items (recall always searches all with project scoping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ListScope {
     /// List only project-local items
@@ -106,66 +102,51 @@ impl std::fmt::Display for ListScope {
     }
 }
 
-/// Read the setting `SAND_<name>` from the environment.
+/// Get the central SQLite database path.
 ///
-/// Falls back to `SEDIMENT_<name>`, the name sand had before 0.6.0, when `SAND_<name>` is unset.
-pub fn setting(name: &str) -> Option<String> {
-    if let Ok(value) = std::env::var(format!("SAND_{name}")) {
-        return Some(value);
-    }
-    let value = std::env::var(format!("SEDIMENT_{name}")).ok()?;
-    deprecated(&format!("SEDIMENT_{name}"), &format!("SAND_{name}"));
-    Some(value)
-}
-
-/// Tell the user on stderr, once per process for each `old`, that a Sediment fallback goes in 1.0.
-///
-/// Never print to stdout: it carries CLI JSON output and MCP JSON-RPC.
-pub fn deprecated(old: &str, new: &str) {
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    if SEEN.lock().unwrap().insert(old.to_string()) {
-        eprintln!("sand: {old} is deprecated and will be removed in 1.0, use {new}");
-    }
-}
-
-/// Get the central database path.
-///
-/// Returns the path in the `SAND_DB` setting, else `~/.sand/data`, else Sediment's
-/// `~/.sediment/data` when only that exists.
-/// Note: LanceDB uses a directory, not a single file.
+/// Returns `SAND_DB` if set and non-empty, else `~/.sand/sand.db`.
 pub fn central_db_path() -> PathBuf {
-    if let Some(path) = setting("DB") {
+    if let Ok(path) = std::env::var("SAND_DB")
+        && !path.trim().is_empty()
+    {
         return PathBuf::from(path);
     }
 
-    default_db_path(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let db_path = home.join(".sand").join("sand.db");
+    warn_if_legacy_store(&home, &db_path);
+    db_path
 }
 
-fn default_db_path(home: &Path) -> PathBuf {
-    let legacy = home.join(".sediment").join("data");
-    if !home.join(".sand").exists() && legacy.exists() {
-        deprecated("~/.sediment/data", "~/.sand/data");
-        return legacy;
+/// Warn once on stderr if `sand.db` does not exist yet while a legacy LanceDB store does.
+fn warn_if_legacy_store(home: &Path, db_path: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    if db_path.exists() || WARNED.load(Ordering::Relaxed) {
+        return;
     }
-    home.join(".sand").join("data")
-}
 
-/// Project configuration Sediment wrote to `.sediment/config`; sand only reads it.
-#[derive(Debug, Deserialize)]
-struct ProjectConfig {
-    project_id: String,
-    /// Set during Sediment's UUID→git migration; cleared after LanceDB items were updated
-    #[serde(default)]
-    migrated_from: Option<String>,
+    for legacy in [
+        home.join(".sand").join("data").join("items.lance"),
+        home.join(".sediment").join("data").join("items.lance"),
+    ] {
+        if legacy.exists() && !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "sand: found legacy LanceDB store at {}, which is not read by SQLite-only sand. \
+                 Export memories to JSONL with an older release and load them with `sand import`.",
+                legacy.parent().unwrap_or(&legacy).display()
+            );
+            break;
+        }
+    }
 }
 
 /// Derive a stable project ID from the git repository's initial (root) commit hash.
 ///
-/// Returns `Ok(Some(hash))` if the project root is inside a git repo with at least one commit.
-/// Returns `Ok(None)` if git is not installed, the directory is not a git repo, or there are no commits.
+/// Returns `Ok(Some(hash))` if `project_root` is inside a non-shallow git repo with >= 1 commit.
+/// Returns `Ok(None)` if git is missing, the directory is not a git repo, shallow, or empty.
 pub fn derive_git_root_commit(project_root: &Path) -> std::io::Result<Option<String>> {
-    // Check for shallow clone — root commit in shallow history is not the true root
     let shallow_check = match Command::new("git")
         .args(["rev-parse", "--is-shallow-repository"])
         .current_dir(project_root)
@@ -204,7 +185,6 @@ pub fn derive_git_root_commit(project_root: &Path) -> std::io::Result<Option<Str
     let stdout = String::from_utf8_lossy(&output.stdout);
     let hash = stdout.lines().next().unwrap_or("").trim();
 
-    // Validate: must be non-empty hex, at most 64 chars (covers SHA-1 40 and SHA-256 64)
     if !hash.is_empty() && hash.len() <= 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
         Ok(Some(hash.to_string()))
     } else {
@@ -215,7 +195,7 @@ pub fn derive_git_root_commit(project_root: &Path) -> std::io::Result<Option<Str
 /// The project a working directory belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
-    /// Directory the id belongs to
+    /// Directory the ID belongs to
     pub root: PathBuf,
     pub id: String,
     /// UUID of a directory that became a git repository; its items still have to move to `id`
@@ -224,13 +204,11 @@ pub struct Project {
 
 /// Find the project of `dir`.
 ///
-/// In a git repository the id is the root commit and nothing is stored. Elsewhere it is a UUID
-/// in the `projects` table of `access_db`, owned by the nearest ancestor that has one. Ids from
-/// Sediment's `.sediment/config` files are imported into the table; the files are only read.
-pub fn resolve_project(dir: &Path, access_db: &Path) -> Result<Project> {
+/// In a git repository the ID is the root commit and nothing is stored. Elsewhere it is a UUID
+/// in the `projects` table of `db_path`, owned by the nearest ancestor that has one.
+pub fn resolve_project(dir: &Path, db_path: &Path) -> Result<Project> {
     let dir = std::fs::canonicalize(dir)?;
-    let table = ProjectTable::open(access_db)?;
-    let state_dir = access_db.parent().unwrap_or(Path::new("."));
+    let table = ProjectTable::open(db_path)?;
 
     if let Some(id) = derive_git_root_commit(&dir)? {
         let Some(git_root) = dir.ancestors().find(|d| d.join(".git").exists()) else {
@@ -240,17 +218,10 @@ pub fn resolve_project(dir: &Path, access_db: &Path) -> Result<Project> {
                 migrate_from: None,
             });
         };
-        // a uuid stored below or at the git root belongs to the time before the repository
         let mut migrate_from = None;
         for level in dir.ancestors() {
-            let stored = match table.get(level)? {
-                Some(stored) => Some(stored),
-                None => legacy_config(level, state_dir)?
-                    .map(|config| config.migrated_from.unwrap_or(config.project_id)),
-            };
-            if let Some(stored) = stored {
+            if let Some(stored) = table.get(level)? {
                 if stored != id {
-                    table.insert(level, &stored)?;
                     migrate_from = Some(stored);
                 }
                 break;
@@ -275,15 +246,7 @@ pub fn resolve_project(dir: &Path, access_db: &Path) -> Result<Project> {
                 migrate_from: None,
             });
         }
-        if let Some(config) = legacy_config(level, state_dir)? {
-            return Ok(Project {
-                root: level.to_path_buf(),
-                id: table.insert(level, &config.project_id)?,
-                migrate_from: None,
-            });
-        }
-        // sediment made these directories project roots
-        if level.join(".sediment").is_dir() || level.join(".git").exists() {
+        if level.join(".git").exists() {
             root = level;
             break;
         }
@@ -296,14 +259,43 @@ pub fn resolve_project(dir: &Path, access_db: &Path) -> Result<Project> {
 }
 
 /// Record that the items of `old_id` were moved to `new_id`.
-pub fn finish_project_migration(access_db: &Path, old_id: &str, new_id: &str) -> Result<()> {
-    ProjectTable::open(access_db)?
+pub fn finish_project_migration(db_path: &Path, old_id: &str, new_id: &str) -> Result<()> {
+    ProjectTable::open(db_path)?
         .conn
         .execute(
             "UPDATE projects SET project_id = ?1 WHERE project_id = ?2",
             rusqlite::params![new_id, old_id],
         )
         .map_err(|e| SandError::Database(format!("Failed to update project ids: {}", e)))?;
+    Ok(())
+}
+
+/// Export all rows from the `projects` table as `(path, project_id, created_at)`.
+pub fn export_projects(db_path: &Path) -> Result<Vec<(String, String, i64)>> {
+    let table = ProjectTable::open(db_path)?;
+    let mut stmt = table
+        .conn
+        .prepare("SELECT path, project_id, created_at FROM projects ORDER BY path ASC")
+        .map_err(|e| SandError::Database(format!("Failed to export projects: {}", e)))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|e| SandError::Database(format!("Failed to export projects: {}", e)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| SandError::Database(format!("Failed to read project: {}", e)))?);
+    }
+    Ok(out)
+}
+
+/// Import a single project mapping (idempotent via `INSERT OR IGNORE`).
+pub fn import_project(db_path: &Path, path: &str, project_id: &str, created_at: i64) -> Result<()> {
+    ProjectTable::open(db_path)?
+        .conn
+        .execute(
+            "INSERT OR IGNORE INTO projects (path, project_id, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![path, project_id, created_at],
+        )
+        .map_err(|e| SandError::Database(format!("Failed to import project: {}", e)))?;
     Ok(())
 }
 
@@ -315,34 +307,19 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Read the config Sediment kept for `dir`: in its central state, else in the directory.
-fn legacy_config(dir: &Path, state_dir: &Path) -> Result<Option<ProjectConfig>> {
-    let key = sha256_hex(dir.as_os_str().as_encoded_bytes());
-    let central = state_dir
-        .join("projects")
-        .join(key)
-        .join(".sediment/config");
-    for path in [central, dir.join(".sediment/config")] {
-        if path.exists()
-            && let Ok(config) = serde_json::from_str(&std::fs::read_to_string(&path)?)
-        {
-            return Ok(Some(config));
-        }
-    }
-    Ok(None)
-}
-
-/// Project ids of directories outside git, in `access.db`.
+/// Project IDs of directories outside git, stored in `sand.db`.
 struct ProjectTable {
     conn: rusqlite::Connection,
 }
 
 impl ProjectTable {
-    fn open(access_db: &Path) -> Result<Self> {
-        if let Some(parent) = access_db.parent() {
+    fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = rusqlite::Connection::open(access_db)
+        let conn = rusqlite::Connection::open(db_path)
             .map_err(|e| SandError::Database(format!("Failed to open project table: {}", e)))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
@@ -383,7 +360,7 @@ impl ProjectTable {
 /// Apply similarity boosting based on project context.
 ///
 /// - Same project: no change (identity)
-/// - Different project: 0.875x penalty (12.5pp spread)
+/// - Different project: 0.875x penalty (12.5% spread)
 /// - Global or no context: no change
 pub fn boost_similarity(
     base: f32,
@@ -391,9 +368,9 @@ pub fn boost_similarity(
     current_project: Option<&str>,
 ) -> f32 {
     match (mem_project, current_project) {
-        (Some(m), Some(c)) if m == c => base, // Same project: no boost needed
-        (Some(_), Some(_)) => base * 0.875,   // Different project: 12.5pp penalty
-        _ => base,                            // Global or no context
+        (Some(m), Some(c)) if m == c => base,
+        (Some(_), Some(_)) => base * 0.875,
+        _ => base,
     }
 }
 
@@ -403,7 +380,6 @@ mod tests {
 
     #[test]
     fn test_sha256_hex() {
-        // sediment keyed its central project configs by this format
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -411,47 +387,24 @@ mod tests {
     }
 
     #[test]
-    fn test_default_db_path_falls_back_to_sediment() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let home = tmp.path();
-        std::fs::create_dir_all(home.join(".sediment/data")).unwrap();
-        assert_eq!(default_db_path(home), home.join(".sediment/data"));
-
-        std::fs::create_dir(home.join(".sand")).unwrap();
-        assert_eq!(default_db_path(home), home.join(".sand/data"));
-    }
-
-    #[test]
     fn test_project_id_outside_git_is_stable_without_marker() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("access.db");
+        let db = tmp.path().join("sand.db");
         let dir = tmp.path().join("p");
         std::fs::create_dir(&dir).unwrap();
         let first = resolve_project(&dir, &db).unwrap();
         assert_eq!(resolve_project(&dir, &db).unwrap(), first);
-        assert!(!dir.join(".sand").exists() && !dir.join(".sediment").exists());
+        assert!(!dir.join(".sand").exists());
     }
 
     #[test]
     fn test_subdirectory_resolves_to_parent_project() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("access.db");
+        let db = tmp.path().join("sand.db");
         let dir = tmp.path().join("p");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let parent = resolve_project(&dir, &db).unwrap();
         assert_eq!(resolve_project(&dir.join("sub"), &db).unwrap(), parent);
-    }
-
-    #[test]
-    fn test_sediment_config_id_is_kept() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path().join("p");
-        std::fs::create_dir_all(dir.join(".sediment")).unwrap();
-        let uuid = "550e8400-e29b-41d4-a716-446655440000";
-        let config = format!(r#"{{"project_id": "{uuid}", "source": "uuid"}}"#);
-        std::fs::write(dir.join(".sediment/config"), config).unwrap();
-        let project = resolve_project(&dir, &tmp.path().join("access.db")).unwrap();
-        assert_eq!(project.id, uuid);
     }
 
     #[test]
@@ -461,7 +414,6 @@ mod tests {
         assert!((boost_similarity(0.5, None, Some("p1")) - 0.5).abs() < 0.001);
     }
 
-    /// Run git in `dir` without the user's or the system's git config, which may sign commits.
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args(args)
@@ -487,23 +439,20 @@ mod tests {
     fn test_derive_git_root_commit_no_commits() {
         let tmp = tempfile::TempDir::new().unwrap();
         git(tmp.path(), &["init", "--quiet"]);
-
-        let result = derive_git_root_commit(tmp.path()).unwrap();
-        assert!(result.is_none(), "Repo with no commits should return None");
+        assert!(derive_git_root_commit(tmp.path()).unwrap().is_none());
     }
 
     #[test]
     fn test_derive_git_root_commit_no_git() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let result = derive_git_root_commit(tmp.path()).unwrap();
-        assert!(result.is_none(), "Non-git directory should return None");
+        assert!(derive_git_root_commit(tmp.path()).unwrap().is_none());
     }
 
     #[test]
     #[ignore] // requires git
     fn test_project_id_from_git_root_commit_stores_nothing() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("access.db");
+        let db = tmp.path().join("sand.db");
         let dir = tmp.path().join("repo");
         std::fs::create_dir(&dir).unwrap();
         git_repo(&dir);
@@ -523,7 +472,7 @@ mod tests {
     #[ignore] // requires git
     fn test_project_id_migration_uuid_to_git() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("access.db");
+        let db = tmp.path().join("sand.db");
         let dir = tmp.path().join("repo");
         std::fs::create_dir(&dir).unwrap();
         let old = resolve_project(&dir, &db).unwrap().id;
@@ -547,14 +496,16 @@ mod tests {
             &["commit", "--quiet", "--allow-empty", "-m", "second"],
         );
 
-        // file:// is required for a local shallow clone
         let origin_url = format!("file://{}", origin_dir.display());
         git(
             tmp.path(),
             &["clone", "--quiet", "--depth=1", &origin_url, "shallow"],
         );
 
-        let result = derive_git_root_commit(&tmp.path().join("shallow")).unwrap();
-        assert!(result.is_none(), "Shallow clone should return None");
+        assert!(
+            derive_git_root_commit(&tmp.path().join("shallow"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

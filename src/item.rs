@@ -47,9 +47,8 @@ impl Item {
         self
     }
 
-    /// Get the text to embed for this item
-    /// For chunked items: first ~500 chars
-    /// For non-chunked items: full content
+    /// Get the text to embed for this item.
+    /// For chunked items: first ~500 chars; for non-chunked items: full content.
     pub fn embedding_text(&self) -> String {
         if self.is_chunked {
             self.content.chars().take(500).collect()
@@ -112,7 +111,7 @@ pub struct ConflictInfo {
     pub id: String,
     /// The content of the conflicting item
     pub content: String,
-    /// Similarity score (0.0-1.0)
+    /// Cosine similarity score (0.0-1.0)
     pub similarity: f32,
 }
 
@@ -125,7 +124,7 @@ pub struct SearchResult {
     pub content: String,
     /// Most relevant chunk content (if chunked)
     pub relevant_excerpt: Option<String>,
-    /// Similarity score (0.0-1.0, higher is more similar)
+    /// Similarity score (higher is more similar)
     pub similarity: f32,
     /// When created
     pub created_at: DateTime<Utc>,
@@ -148,7 +147,6 @@ impl SearchResult {
 
     /// Create from an item with chunk excerpt
     pub fn from_item_with_excerpt(item: &Item, similarity: f32, excerpt: String) -> Self {
-        // For chunked items, show a preview of the content
         let content: String = item.content.chars().take(100).collect();
         Self {
             id: item.id.clone(),
@@ -158,19 +156,6 @@ impl SearchResult {
             created_at: item.created_at,
             project_id: item.project_id.clone(),
         }
-    }
-}
-
-/// Filters for search/list queries
-#[derive(Debug, Default, Clone)]
-pub struct ItemFilters {
-    /// Minimum similarity threshold (0.0-1.0)
-    pub min_similarity: Option<f32>,
-}
-
-impl ItemFilters {
-    pub fn new() -> Self {
-        Self::default()
     }
 }
 

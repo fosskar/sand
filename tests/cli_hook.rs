@@ -6,7 +6,7 @@ use serde_json::json;
 /// Run `sand hook recall` for one prompt and return its stdout.
 fn hook(dir: &Path, session_id: &str, prompt: &str) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sand"))
-        .env("SAND_DB", dir.join("data"))
+        .env("SAND_DB", dir.join("sand.db"))
         .env("XDG_RUNTIME_DIR", dir)
         .args(["hook", "recall", "--max-tries", "2"])
         .stdin(std::process::Stdio::piped())
@@ -31,11 +31,15 @@ fn test_hook_recall_counts_prompts_without_match_up_to_max_tries() {
     let dir = tmp.path();
     let marker = dir.join("sand-recall").join("s_1");
 
-    // the database does not exist, so no prompt matches
     for tries in ["1", "2", "2"] {
         assert_eq!(hook(dir, "s/1", "which shell does the user use"), "");
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), tries);
     }
+
+    // Corrupted marker file recovers cleanly instead of failing the hook
+    std::fs::write(&marker, "not-a-number").unwrap();
+    assert_eq!(hook(dir, "s/1", "which shell does the user use"), "");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "1");
 }
 
 #[test]
@@ -45,7 +49,7 @@ fn test_hook_recall_prints_once_per_session() {
     let dir = tmp.path();
     let note = "the user prefers fish as the interactive shell";
     let stored = Command::new(env!("CARGO_BIN_EXE_sand"))
-        .env("SAND_DB", dir.join("data"))
+        .env("SAND_DB", dir.join("sand.db"))
         .current_dir(dir)
         .args(["store", "--scope", "global", note])
         .output()
@@ -60,7 +64,6 @@ fn test_hook_recall_prints_once_per_session() {
         ""
     );
 
-    // a session whose first prompt matched nothing recalls again on the next one
     assert_eq!(hook(dir, "b", "rust lifetime elision rules"), "");
     assert!(hook(dir, "b", "which interactive shell does the user prefer").contains(note));
 }

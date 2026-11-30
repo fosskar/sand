@@ -1,6 +1,6 @@
 [package]
 name = "sand"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
 repository = "https://github.com/fosskar/sand"
 homepage = "https://github.com/fosskar/sand"
@@ -20,36 +20,23 @@ path = "src/lib.rs"
 name = "sand"
 path = "src/main.rs"
 
-[[bin]]
-name = "sediment"
-path = "src/bin/sediment.rs"
-
 [dependencies]
-# Database - LanceDB for vector storage
-lancedb = "0.27"
-# Arrow crates - must match lancedb's version (v57)
-arrow-array = "57"
-arrow-schema = "57"
+# Storage - single-file SQLite with bundled FTS5
+rusqlite = { version = "0.43", features = ["bundled"] }
 
-# Embeddings - using candle for simpler integration
+# Embeddings - local inference via Candle
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
-hf-hub = { version = "1", features = ["blocking", "rustls-tls"] }
-tokenizers = "0.23"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# Async
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
-
 # CLI
 clap = { version = "4", features = ["derive"] }
-
-# access.db: graph, consolidation queue, project ids
-rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Utils
 uuid = { version = "1", features = ["v4"] }
@@ -60,18 +47,20 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 sha2 = "0.11"
-futures = "0.3"
 
 [features]
 bench = []
 
 [dev-dependencies]
 tempfile = "3"
-criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 rand = "0.10"
 
 [profile.release]
 panic = "abort"
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [[bench]]
 name = "recall_bench"

@@ -6,7 +6,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backend::{Backend, BackendError, StoreRequest, truncate};
-use crate::retry::{RetryConfig, with_retry};
 use crate::{ListScope, StoreScope};
 
 use super::protocol::{CallToolResult, Tool};
@@ -59,13 +58,13 @@ pub fn get_tools() -> Vec<Tool> {
         },
         Tool {
             name: "recall".to_string(),
-            description: "Search the user's long-term memory by semantic similarity, across project and global items. Call this at the start of a conversation and before work where earlier context could matter: user preferences, prior decisions, project conventions. Returns matching items with relevant excerpts for chunked content.".to_string(),
+            description: "Search the user's long-term memory by semantic similarity and BM25 keywords, across project and global items. Call this at the start of a conversation and before work where earlier context could matter: user preferences, prior decisions, project conventions. Returns matching items with relevant excerpts for chunked content.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "What to search for (semantic search)"
+                        "description": "What to search for (hybrid semantic + keyword search)"
                     },
                     "limit": {
                         "type": "number",
@@ -78,7 +77,7 @@ pub fn get_tools() -> Vec<Tool> {
         },
         Tool {
             name: "list".to_string(),
-            description: "List stored items.".to_string(),
+            description: "List stored items (newest first).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -122,7 +121,6 @@ pub struct StoreParams {
     pub scope: Option<String>,
     #[serde(default)]
     pub replace_id: Option<String>,
-    /// Override creation timestamp (Unix seconds). Benchmark builds only.
     #[cfg(feature = "bench")]
     #[serde(default)]
     pub created_at: Option<i64>,
@@ -150,70 +148,23 @@ pub struct ForgetParams {
 
 // ========== Tool Execution ==========
 
-pub async fn execute_tool<B: Backend>(
+pub fn execute_tool<B: Backend>(
     ctx: &ServerContext<B>,
     name: &str,
     args: Option<Value>,
 ) -> CallToolResult {
-    let config = RetryConfig::default();
-    let args_for_retry = args.clone();
-
-    let result = with_retry(&config, || {
-        let backend = &ctx.backend;
-        let name_ref = name;
-        let args_clone = args_for_retry.clone();
-
-        async move {
-            let result = match name_ref {
-                "store" => execute_store(backend, args_clone).await,
-                "recall" => execute_recall(backend, args_clone).await,
-                "list" => execute_list(backend, args_clone).await,
-                "forget" => execute_forget(backend, args_clone).await,
-                _ => return Ok(CallToolResult::error(format!("Unknown tool: {}", name_ref))),
-            };
-
-            if result.is_error.unwrap_or(false)
-                && let Some(content) = result.content.first()
-                && is_retryable_error(&content.text)
-            {
-                return Err(content.text.clone());
-            }
-
-            Ok(result)
-        }
-    })
-    .await;
-
-    match result {
-        Ok(call_result) => call_result,
-        Err(e) => {
-            tracing::error!("Operation failed after retries: {}", e);
-            CallToolResult::error("Operation failed after retries")
-        }
+    // SQLite busy_timeout=5000 handles lock contention natively at the C level;
+    // we do not wrap tool calls in application-level retries so `store` stays strictly once.
+    match name {
+        "store" => execute_store(&ctx.backend, args),
+        "recall" => execute_recall(&ctx.backend, args),
+        "list" => execute_list(&ctx.backend, args),
+        "forget" => execute_forget(&ctx.backend, args),
+        _ => CallToolResult::error(format!("Unknown tool: {}", name)),
     }
 }
 
-fn is_retryable_error(error_msg: &str) -> bool {
-    let retryable_patterns = [
-        "connection",
-        "timeout",
-        "temporarily unavailable",
-        "resource busy",
-        "lock",
-        "I/O error",
-        "Failed to open",
-        "Failed to connect",
-    ];
-
-    let lower = error_msg.to_lowercase();
-    retryable_patterns
-        .iter()
-        .any(|p| lower.contains(&p.to_lowercase()))
-}
-
-// ========== Tool Implementations ==========
-
-async fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
+fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
     let params: StoreParams = match args {
         Some(v) => match serde_json::from_value(v) {
             Ok(p) => p,
@@ -229,9 +180,6 @@ async fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolR
         return CallToolResult::error("Content must not be empty");
     }
 
-    // Reject oversized content to prevent OOM during embedding/chunking.
-    // Intentionally byte-based (not char-based): memory allocation is proportional
-    // to byte length, so this is the correct metric for OOM prevention.
     const MAX_CONTENT_BYTES: usize = 1_000_000;
     if params.content.len() > MAX_CONTENT_BYTES {
         return CallToolResult::error(format!(
@@ -241,14 +189,12 @@ async fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolR
         ));
     }
 
-    // Parse scope
-    let scope = params
+    let scope = match params
         .scope
         .as_deref()
         .map(|s| s.parse::<StoreScope>())
-        .transpose();
-
-    let scope = match scope {
+        .transpose()
+    {
         Ok(s) => s.unwrap_or(StoreScope::Project),
         Err(e) => return CallToolResult::error(e),
     };
@@ -265,7 +211,7 @@ async fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolR
         created_at,
     };
 
-    match backend.store(request).await {
+    match backend.store(request) {
         Ok(stored) => {
             let message = match stored.replaced_id {
                 Some(ref old_id) => format!("Stored in {} scope (replaced {})", scope, old_id),
@@ -306,7 +252,7 @@ async fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolR
     }
 }
 
-async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
+fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
     let params: RecallParams = match args {
         Some(v) => match serde_json::from_value(v) {
             Ok(p) => p,
@@ -322,9 +268,6 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
         return CallToolResult::error("Query must not be empty");
     }
 
-    // Reject oversized queries to prevent OOM during tokenization.
-    // The model truncates to 512 tokens (~2KB of English text), so anything
-    // beyond 10KB is wasted processing.
     const MAX_QUERY_BYTES: usize = 10_000;
     if params.query.len() > MAX_QUERY_BYTES {
         return CallToolResult::error(format!(
@@ -336,7 +279,7 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
 
     let limit = params.limit.unwrap_or(5).min(100);
 
-    let recalled = match backend.recall(&params.query, limit).await {
+    let recalled = match backend.recall(&params.query, limit) {
         Ok(r) => r,
         Err(e) => return backend_error(e),
     };
@@ -347,9 +290,8 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
         return CallToolResult::success("No items found matching your query.");
     }
 
-    let results = &recall_result.results;
-
-    let formatted: Vec<Value> = results
+    let formatted: Vec<Value> = recall_result
+        .results
         .iter()
         .map(|r| {
             let mut obj = json!({
@@ -359,7 +301,6 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
                 "created": r.created_at.to_rfc3339(),
             });
 
-            // Include raw (pre-decay) similarity when decay scoring was applied
             if let Some(&raw_sim) = recall_result.raw_similarities.get(&r.id)
                 && (raw_sim - r.similarity).abs() > 0.001
             {
@@ -370,7 +311,6 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
                 obj["relevant_excerpt"] = json!(excerpt);
             }
 
-            // Cross-project flag
             if let Some(current_pid) = backend.project_id()
                 && let Some(ref item_pid) = r.project_id
                 && item_pid != current_pid
@@ -378,7 +318,6 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
                 obj["cross_project"] = json!(true);
             }
 
-            // Related IDs from graph (batch lookup)
             if let Some(related) = neighbors_map.get(&r.id)
                 && !related.is_empty()
             {
@@ -390,7 +329,7 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
         .collect();
 
     let mut result_json = json!({
-        "count": results.len(),
+        "count": recall_result.results.len(),
         "results": formatted
     });
 
@@ -408,7 +347,7 @@ async fn execute_recall(backend: &impl Backend, args: Option<Value>) -> CallTool
     )
 }
 
-async fn execute_list(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
+fn execute_list(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
     let params: ListParams =
         args.and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or(ListParams {
@@ -418,18 +357,17 @@ async fn execute_list(backend: &impl Backend, args: Option<Value>) -> CallToolRe
 
     let limit = params.limit.unwrap_or(10).min(100);
 
-    let scope = params
+    let scope = match params
         .scope
         .as_deref()
         .map(|s| s.parse::<ListScope>())
-        .transpose();
-
-    let scope = match scope {
+        .transpose()
+    {
         Ok(s) => s.unwrap_or(ListScope::Project),
         Err(e) => return CallToolResult::error(e),
     };
 
-    match backend.list(limit, scope).await {
+    match backend.list(limit, scope) {
         Ok(items) => {
             if items.is_empty() {
                 CallToolResult::success("No items stored yet.")
@@ -468,7 +406,7 @@ async fn execute_list(backend: &impl Backend, args: Option<Value>) -> CallToolRe
     }
 }
 
-async fn execute_forget(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
+fn execute_forget(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
     let params: ForgetParams = match args {
         Some(v) => match serde_json::from_value(v) {
             Ok(p) => p,
@@ -480,7 +418,7 @@ async fn execute_forget(backend: &impl Backend, args: Option<Value>) -> CallTool
         None => return CallToolResult::error("Missing parameters"),
     };
 
-    match backend.forget(&params.id).await {
+    match backend.forget(&params.id) {
         Ok(()) => {
             let result = json!({
                 "success": true,
@@ -495,10 +433,8 @@ async fn execute_forget(backend: &impl Backend, args: Option<Value>) -> CallTool
     }
 }
 
-// ========== Utilities ==========
-
-/// Turn a backend error into a tool error. Failures are logged in detail and reported
-/// to the MCP client by their context only, so no file paths or database internals leak.
+/// Turn a backend error into a tool error. Internal details are logged to stderr
+/// while only static context is returned to the MCP client.
 fn backend_error(err: BackendError) -> CallToolResult {
     match err {
         BackendError::Failed { context, error } => {
@@ -518,174 +454,25 @@ mod tests {
 
     use crate::backend::LocalBackend;
 
-    // list rejects project ids that are not hex
     const PROJECT_A: &str = "00000000000000000000000000000000000000aa";
     const PROJECT_B: &str = "00000000000000000000000000000000000000bb";
 
-    /// Create a ServerContext with temp dirs for integration testing.
-    async fn setup_test_context() -> (ServerContext<LocalBackend>, tempfile::TempDir) {
+    fn setup_test_context() -> (ServerContext<LocalBackend>, tempfile::TempDir) {
         let tmp = tempfile::TempDir::new().unwrap();
         let ctx = test_context(tmp.path(), PROJECT_A);
         (ctx, tmp)
     }
 
-    /// A ServerContext on the store in `dir`, acting for `project_id`.
     fn test_context(dir: &Path, project_id: &str) -> ServerContext<LocalBackend> {
         let embedder = Arc::new(crate::Embedder::new().unwrap());
         ServerContext {
-            backend: LocalBackend::new(dir.join("data"), Some(project_id.to_string()))
+            backend: LocalBackend::new(dir.join("sand.db"), Some(project_id.to_string()))
                 .with_background_work(embedder),
             rate_limit: Mutex::new(super::super::server::RateLimitState {
                 window_start_ms: 0,
                 count: 0,
             }),
         }
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_store_and_recall_roundtrip() {
-        let (ctx, _tmp) = setup_test_context().await;
-
-        // Store an item
-        let store_result = execute_tool(
-            &ctx,
-            "store",
-            Some(json!({ "content": "Rust is a systems programming language" })),
-        )
-        .await;
-        assert!(
-            store_result.is_error.is_none(),
-            "Store should succeed: {:?}",
-            store_result.content
-        );
-
-        // Recall by query
-        let recall_result = execute_tool(
-            &ctx,
-            "recall",
-            Some(json!({ "query": "systems programming language" })),
-        )
-        .await;
-        assert!(recall_result.is_error.is_none(), "Recall should succeed");
-
-        let text = &recall_result.content[0].text;
-        assert!(
-            text.contains("Rust is a systems programming language"),
-            "Recall should return stored content, got: {}",
-            text
-        );
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_store_conflict_detection() {
-        let (ctx, _tmp) = setup_test_context().await;
-
-        // Store first item
-        execute_tool(
-            &ctx,
-            "store",
-            Some(json!({ "content": "The quick brown fox jumps over the lazy dog" })),
-        )
-        .await;
-
-        // Store nearly identical item
-        let result = execute_tool(
-            &ctx,
-            "store",
-            Some(json!({ "content": "The quick brown fox jumps over the lazy dog" })),
-        )
-        .await;
-        assert!(result.is_error.is_none(), "Store should succeed");
-
-        let text = &result.content[0].text;
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(
-            parsed.get("potential_conflicts").is_some(),
-            "Should detect conflict for near-duplicate content, got: {}",
-            text
-        );
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_forget_removes_item() {
-        let (ctx, _tmp) = setup_test_context().await;
-
-        // Store an item
-        let store_result = execute_tool(
-            &ctx,
-            "store",
-            Some(json!({ "content": "Item to be forgotten" })),
-        )
-        .await;
-        let text = &store_result.content[0].text;
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        let item_id = parsed["id"].as_str().unwrap().to_string();
-
-        // Forget it
-        let forget_result = execute_tool(&ctx, "forget", Some(json!({ "id": item_id }))).await;
-        assert!(forget_result.is_error.is_none(), "Forget should succeed");
-
-        // List should be empty
-        let list_result = execute_tool(&ctx, "list", Some(json!({ "scope": "project" }))).await;
-        let text = &list_result.content[0].text;
-        assert!(
-            text.contains("No items stored yet"),
-            "Should have no items after forget, got: {}",
-            text
-        );
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_store_replace_id() {
-        let (ctx, _tmp) = setup_test_context().await;
-
-        // Store an item
-        let store_result = execute_tool(
-            &ctx,
-            "store",
-            Some(json!({ "content": "Original content to replace" })),
-        )
-        .await;
-        assert!(store_result.is_error.is_none(), "Store should succeed");
-        let text = &store_result.content[0].text;
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        let old_id = parsed["id"].as_str().unwrap().to_string();
-
-        // Store with replace_id
-        let replace_result = execute_tool(
-            &ctx,
-            "store",
-            Some(json!({
-                "content": "Updated replacement content",
-                "replace_id": old_id
-            })),
-        )
-        .await;
-        assert!(replace_result.is_error.is_none(), "Replace should succeed");
-        let text = &replace_result.content[0].text;
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(
-            parsed["replaced_id"].is_string(),
-            "Should include replaced_id"
-        );
-        assert_eq!(parsed["replaced_id"].as_str().unwrap(), old_id);
-        assert!(
-            parsed["message"].as_str().unwrap().contains("replaced"),
-            "Message should mention replacement"
-        );
-
-        // Old item should be gone
-        let list_result = execute_tool(&ctx, "list", Some(json!({ "scope": "project" }))).await;
-        let text = &list_result.content[0].text;
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(
-            parsed["count"], 1,
-            "Should have exactly 1 item after replace"
-        );
     }
 
     fn store_id(result: &CallToolResult) -> String {
@@ -698,8 +485,8 @@ mod tests {
         parsed["id"].as_str().unwrap().to_string()
     }
 
-    async fn list_ids(ctx: &ServerContext<LocalBackend>, scope: &str) -> Vec<String> {
-        let result = execute_tool(ctx, "list", Some(json!({ "scope": scope }))).await;
+    fn list_ids(ctx: &ServerContext<LocalBackend>, scope: &str) -> Vec<String> {
+        let result = execute_tool(ctx, "list", Some(json!({ "scope": scope })));
         assert!(
             result.is_error.is_none(),
             "list failed: {:?}",
@@ -718,37 +505,132 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore] // requires model download
-    async fn test_store_global_scope_is_global() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ctx = test_context(tmp.path(), PROJECT_A);
+    fn test_store_and_recall_roundtrip() {
+        let (ctx, _tmp) = setup_test_context();
+
+        let store_result = execute_tool(
+            &ctx,
+            "store",
+            Some(json!({ "content": "Rust is a systems programming language" })),
+        );
+        assert!(store_result.is_error.is_none());
+
+        let recall_result = execute_tool(
+            &ctx,
+            "recall",
+            Some(json!({ "query": "systems programming language" })),
+        );
+        assert!(recall_result.is_error.is_none());
+        assert!(
+            recall_result.content[0]
+                .text
+                .contains("Rust is a systems programming language")
+        );
+    }
+
+    #[test]
+    #[ignore] // requires model download
+    fn test_store_conflict_detection() {
+        let (ctx, _tmp) = setup_test_context();
+
+        execute_tool(
+            &ctx,
+            "store",
+            Some(json!({ "content": "The quick brown fox jumps over the lazy dog" })),
+        );
 
         let result = execute_tool(
             &ctx,
             "store",
-            Some(json!({ "content": "the user prefers tabs over spaces", "scope": "global" })),
-        )
-        .await;
-        let id = store_id(&result);
+            Some(json!({ "content": "The quick brown fox jumps over the lazy dog" })),
+        );
+        assert!(result.is_error.is_none());
+        let parsed: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert!(parsed.get("potential_conflicts").is_some());
+    }
 
-        assert_eq!(list_ids(&ctx, "global").await, vec![id.clone()]);
-        assert!(list_ids(&ctx, "project").await.is_empty());
-        assert_eq!(list_ids(&ctx, "all").await, vec![id.clone()]);
+    #[test]
+    #[ignore] // requires model download
+    fn test_forget_removes_item() {
+        let (ctx, _tmp) = setup_test_context();
 
-        // another project sees the item as global: no cross-project flag, may forget it
-        let ctx = test_context(tmp.path(), PROJECT_B);
-        let recall = execute_tool(
+        let item_id = store_id(&execute_tool(
             &ctx,
+            "store",
+            Some(json!({ "content": "Item to be forgotten" })),
+        ));
+
+        let forget_result = execute_tool(&ctx, "forget", Some(json!({ "id": item_id })));
+        assert!(forget_result.is_error.is_none());
+        assert!(list_ids(&ctx, "project").is_empty());
+    }
+
+    #[test]
+    #[ignore] // requires model download
+    fn test_store_replace_id_and_cross_project_protection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx_a = test_context(tmp.path(), PROJECT_A);
+        let ctx_b = test_context(tmp.path(), PROJECT_B);
+
+        let old_id = store_id(&execute_tool(
+            &ctx_a,
+            "store",
+            Some(json!({ "content": "Original content in project A" })),
+        ));
+
+        // Project B must NOT be able to replace Project A's item
+        let cross_replace = execute_tool(
+            &ctx_b,
+            "store",
+            Some(json!({
+                "content": "Attempted cross-project overwrite",
+                "replace_id": old_id
+            })),
+        );
+        assert_eq!(cross_replace.is_error, Some(true));
+        assert!(list_ids(&ctx_b, "project").is_empty());
+        assert_eq!(list_ids(&ctx_a, "project"), vec![old_id.clone()]);
+
+        // Same-project replace succeeds
+        let replace_result = execute_tool(
+            &ctx_a,
+            "store",
+            Some(json!({
+                "content": "Updated replacement content",
+                "replace_id": old_id
+            })),
+        );
+        assert!(replace_result.is_error.is_none());
+        let parsed: Value = serde_json::from_str(&replace_result.content[0].text).unwrap();
+        assert_eq!(parsed["replaced_id"].as_str().unwrap(), old_id);
+        assert_eq!(list_ids(&ctx_a, "project").len(), 1);
+    }
+
+    #[test]
+    #[ignore] // requires model download
+    fn test_store_global_scope_is_global() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = test_context(tmp.path(), PROJECT_A);
+
+        let id = store_id(&execute_tool(
+            &ctx,
+            "store",
+            Some(json!({ "content": "the user prefers tabs over spaces", "scope": "global" })),
+        ));
+
+        assert_eq!(list_ids(&ctx, "global"), vec![id.clone()]);
+        assert!(list_ids(&ctx, "project").is_empty());
+        assert_eq!(list_ids(&ctx, "all"), vec![id.clone()]);
+
+        let ctx_b = test_context(tmp.path(), PROJECT_B);
+        let recall = execute_tool(
+            &ctx_b,
             "recall",
             Some(json!({ "query": "the user prefers tabs over spaces" })),
-        )
-        .await;
-        assert!(
-            recall.is_error.is_none(),
-            "recall failed: {:?}",
-            recall.content
         );
+        assert!(recall.is_error.is_none());
         let parsed: Value = serde_json::from_str(&recall.content[0].text).unwrap();
         let hit = parsed["results"]
             .as_array()
@@ -758,21 +640,16 @@ mod tests {
             .expect("recall should return the global item");
         assert!(hit.get("cross_project").is_none(), "got: {}", hit);
 
-        let forget = execute_tool(&ctx, "forget", Some(json!({ "id": id }))).await;
-        assert!(
-            forget.is_error.is_none(),
-            "forget failed: {:?}",
-            forget.content
-        );
-        assert!(list_ids(&ctx, "all").await.is_empty());
+        let forget = execute_tool(&ctx_b, "forget", Some(json!({ "id": id })));
+        assert!(forget.is_error.is_none());
+        assert!(list_ids(&ctx_b, "all").is_empty());
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore] // requires model download
-    async fn test_store_replace_id_invalid() {
-        let (ctx, _tmp) = setup_test_context().await;
+    fn test_store_replace_id_invalid() {
+        let (ctx, _tmp) = setup_test_context();
 
-        // Store with an invalid replace_id — should still succeed (non-fatal)
         let result = execute_tool(
             &ctx,
             "store",
@@ -780,22 +657,10 @@ mod tests {
                 "content": "Content with bad replace_id",
                 "replace_id": "not a valid id!@#$"
             })),
-        )
-        .await;
-        assert!(
-            result.is_error.is_none(),
-            "Store should succeed even with invalid replace_id"
         );
-        let text = &result.content[0].text;
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(
-            parsed["success"].as_bool().unwrap(),
-            "Should report success"
-        );
-        // Should NOT have replaced_id since the ID was invalid
-        assert!(
-            parsed.get("replaced_id").is_none(),
-            "Should not include replaced_id for invalid ID"
-        );
+        assert!(result.is_error.is_none());
+        let parsed: Value = serde_json::from_str(&result.content[0].text).unwrap();
+        assert!(parsed["success"].as_bool().unwrap());
+        assert!(parsed.get("replaced_id").is_none());
     }
 }

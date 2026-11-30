@@ -34,7 +34,6 @@
       packages = forAllSystems (pkgs: {
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.sand;
         sand = pkgs.callPackage ./nix/package.nix { };
-        sediment = self.packages.${pkgs.stdenv.hostPlatform.system}.sand;
       });
 
       devShells = forAllSystems (pkgs: {

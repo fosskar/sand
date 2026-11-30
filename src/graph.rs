@@ -1,14 +1,29 @@
 //! Graph store using SQLite for relationship tracking between memories.
 //!
-//! Provides a graph layer alongside LanceDB for tracking
-//! relationships like RELATED, SUPERSEDES, and CO_ACCESSED between items.
+//! Lives in the same `sand.db` file as items and chunks, tracking `RELATED`,
+//! `SUPERSEDES`, and `CO_ACCESSED` edges between memories.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::error::{Result, SandError};
+
+/// Serializable graph edge for `sand export` / `sand import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExportEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub edge_type: String,
+    pub strength: f64,
+    pub rel_type: String,
+    pub count: i64,
+    pub last_at: i64,
+    pub created_at: i64,
+}
 
 /// SQLite-backed graph store for memory relationships.
 pub struct GraphStore {
@@ -16,9 +31,14 @@ pub struct GraphStore {
 }
 
 impl GraphStore {
-    /// Open or create the graph store using the given SQLite database path.
-    /// Shares the same file as access.db.
+    /// Open or create the graph tables in the SQLite database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
         let conn = Connection::open(path)
             .map_err(|e| SandError::Database(format!("Failed to open graph database: {}", e)))?;
 
@@ -68,10 +88,10 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Remove a Memory node and all its edges from the graph.
+    /// Remove a Memory node and its edges from the graph.
+    ///
+    /// Preserves incoming `SUPERSEDES` edges (`to_id = id`) so provenance chains stay intact.
     pub fn remove_node(&self, id: &str) -> Result<()> {
-        // Preserve incoming SUPERSEDES edges (where this node is the to_id)
-        // so that lineage/provenance chains remain intact after node removal.
         self.conn
             .execute(
                 "DELETE FROM graph_edges WHERE from_id = ?1 OR (to_id = ?1 AND edge_type != 'supersedes')",
@@ -87,7 +107,9 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Add a RELATED edge between two Memory nodes.
+    /// Add an undirected `RELATED` edge between two Memory nodes.
+    ///
+    /// Endpoint order is normalized (`a <= b`) so `(A, B)` and `(B, A)` do not duplicate.
     pub fn add_related_edge(
         &self,
         from_id: &str,
@@ -95,24 +117,29 @@ impl GraphStore {
         strength: f64,
         rel_type: &str,
     ) -> Result<()> {
+        if from_id == to_id {
+            return Ok(());
+        }
+        let (a, b) = if from_id <= to_id {
+            (from_id, to_id)
+        } else {
+            (to_id, from_id)
+        };
         let now = chrono::Utc::now().timestamp();
 
         self.conn
             .execute(
                 "INSERT OR IGNORE INTO graph_edges (from_id, to_id, edge_type, strength, rel_type, created_at)
                  VALUES (?1, ?2, 'related', ?3, ?4, ?5)",
-                params![from_id, to_id, strength, rel_type, now],
+                params![a, b, strength, rel_type, now],
             )
             .map_err(|e| SandError::Database(format!("Failed to add related edge: {}", e)))?;
 
-        debug!(
-            "Added RELATED edge: {} -> {} ({})",
-            from_id, to_id, rel_type
-        );
+        debug!("Added RELATED edge: {} <-> {} ({})", a, b, rel_type);
         Ok(())
     }
 
-    /// Add a SUPERSEDES edge from new_id to old_id.
+    /// Add a directed `SUPERSEDES` edge from `new_id` to `old_id`.
     pub fn add_supersedes_edge(&self, new_id: &str, old_id: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
 
@@ -128,12 +155,9 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Get 1-hop neighbors of the given item IDs via RELATED or SUPERSEDES edges.
-    /// Returns (neighbor_id, rel_type, strength) tuples.
+    /// Get deduplicated 1-hop live neighbors of `ids` via `RELATED` or `SUPERSEDES` edges.
     ///
-    /// Note on parameter binding: SQLite reuses the same positional parameters (?1..?N)
-    /// across all three IN clauses and the CASE expression. This is correct because
-    /// SQLite binds by position, so the same parameter set is applied to each reference.
+    /// Excludes input IDs and dead/deleted nodes (e.g. targets of preserved `SUPERSEDES` edges).
     pub fn get_neighbors(
         &self,
         ids: &[&str],
@@ -143,19 +167,24 @@ impl GraphStore {
             return Ok(Vec::new());
         }
 
-        let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
+        let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
         let ph = placeholders.join(",");
         let strength_idx = ids.len() + 1;
 
         let sql = format!(
             "SELECT
-                CASE WHEN from_id IN ({ph}) THEN to_id ELSE from_id END AS neighbor,
-                CASE WHEN edge_type = 'related' THEN rel_type ELSE 'supersedes' END AS rtype,
-                strength
-             FROM graph_edges
-             WHERE (from_id IN ({ph}) OR to_id IN ({ph}))
-               AND edge_type IN ('related', 'supersedes')
-               AND strength >= ?{strength_idx}
+                CASE WHEN e.from_id IN ({ph}) THEN e.to_id ELSE e.from_id END AS neighbor,
+                CASE WHEN e.edge_type = 'related' THEN e.rel_type ELSE 'supersedes' END AS rtype,
+                e.strength
+             FROM graph_edges e
+             WHERE (e.from_id IN ({ph}) OR e.to_id IN ({ph}))
+               AND e.edge_type IN ('related', 'supersedes')
+               AND e.strength >= ?{strength_idx}
+               AND EXISTS (
+                   SELECT 1 FROM graph_nodes gn
+                   WHERE gn.id = CASE WHEN e.from_id IN ({ph}) THEN e.to_id ELSE e.from_id END
+               )
+             ORDER BY e.strength DESC
              LIMIT 100"
         );
 
@@ -165,7 +194,7 @@ impl GraphStore {
 
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for id in ids {
-            param_values.push(Box::new(id.to_string()));
+            param_values.push(Box::new((*id).to_string()));
         }
         param_values.push(Box::new(min_strength));
 
@@ -182,13 +211,13 @@ impl GraphStore {
             })
             .map_err(|e| SandError::Database(format!("Failed to query neighbors: {}", e)))?;
 
-        // Filter out input IDs from results so we never return a query ID as its own neighbor
-        let input_set: std::collections::HashSet<&str> = ids.iter().copied().collect();
+        let input_set: HashSet<&str> = ids.iter().copied().collect();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut results = Vec::new();
         for row in rows {
             let r =
                 row.map_err(|e| SandError::Database(format!("Failed to read neighbor: {}", e)))?;
-            if !input_set.contains(r.0.as_str()) {
+            if !input_set.contains(r.0.as_str()) && seen.insert(r.0.clone()) {
                 results.push(r);
             }
         }
@@ -196,28 +225,20 @@ impl GraphStore {
         Ok(results)
     }
 
-    /// Record co-access between pairs of item IDs.
-    /// Creates or increments CO_ACCESSED edges.
+    /// Record co-access between pairs of top item IDs (at most top 3 to bound pair growth).
     pub fn record_co_access(&self, item_ids: &[String]) -> Result<()> {
         if item_ids.len() < 2 {
             return Ok(());
         }
 
-        // Performance optimization: limit co-access recording to the top 3 items
-        // by position to bound the O(n^2) pair generation. Items beyond position 3
-        // in recall results won't have co-access edges recorded.
-        let item_ids = if item_ids.len() > 3 {
-            &item_ids[..3]
-        } else {
-            item_ids
-        };
-
+        let item_ids = &item_ids[..item_ids.len().min(3)];
         let now = chrono::Utc::now().timestamp();
 
         for i in 0..item_ids.len() {
             for j in (i + 1)..item_ids.len() {
-                // Normalize edge direction: smaller ID always goes first to prevent
-                // duplicate edges (A,B) and (B,A) from accumulating separately.
+                if item_ids[i] == item_ids[j] {
+                    continue;
+                }
                 let (a, b) = if item_ids[i] <= item_ids[j] {
                     (&item_ids[i], &item_ids[j])
                 } else {
@@ -241,26 +262,29 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Get items that are frequently co-accessed with the given IDs.
-    /// Returns (neighbor_id, co_access_count) tuples.
+    /// Get live items frequently co-accessed with `ids`.
     pub fn get_co_accessed(&self, ids: &[&str], min_count: i64) -> Result<Vec<(String, i64)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
+        let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
         let ph = placeholders.join(",");
         let min_idx = ids.len() + 1;
 
         let sql = format!(
             "SELECT
-                CASE WHEN from_id IN ({ph}) THEN to_id ELSE from_id END AS neighbor,
-                count
-             FROM graph_edges
-             WHERE (from_id IN ({ph}) OR to_id IN ({ph}))
-               AND edge_type = 'co_accessed'
-               AND count >= ?{min_idx}
-             ORDER BY count DESC
+                CASE WHEN e.from_id IN ({ph}) THEN e.to_id ELSE e.from_id END AS neighbor,
+                e.count
+             FROM graph_edges e
+             WHERE (e.from_id IN ({ph}) OR e.to_id IN ({ph}))
+               AND e.edge_type = 'co_accessed'
+               AND e.count >= ?{min_idx}
+               AND EXISTS (
+                   SELECT 1 FROM graph_nodes gn
+                   WHERE gn.id = CASE WHEN e.from_id IN ({ph}) THEN e.to_id ELSE e.from_id END
+               )
+             ORDER BY e.count DESC
              LIMIT 50"
         );
 
@@ -270,7 +294,7 @@ impl GraphStore {
 
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for id in ids {
-            param_values.push(Box::new(id.to_string()));
+            param_values.push(Box::new((*id).to_string()));
         }
         param_values.push(Box::new(min_count));
 
@@ -283,41 +307,42 @@ impl GraphStore {
             })
             .map_err(|e| SandError::Database(format!("Failed to query co-access: {}", e)))?;
 
+        let input_set: HashSet<&str> = ids.iter().copied().collect();
         let mut results = Vec::new();
         for row in rows {
             let r =
                 row.map_err(|e| SandError::Database(format!("Failed to read co-access: {}", e)))?;
-            results.push(r);
+            if !input_set.contains(r.0.as_str()) {
+                results.push(r);
+            }
         }
 
-        // Deduplicate by target_id, keeping highest count
         results.sort_by_key(|a| std::cmp::Reverse(a.1));
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         results.retain(|(id, _)| seen.insert(id.clone()));
 
         Ok(results)
     }
 
-    /// Transfer all edges from one node to another (used during consolidation merge).
+    /// Transfer `RELATED` edges from `from_id` to `to_id` (used during replace / merge).
     pub fn transfer_edges(&self, from_id: &str, to_id: &str) -> Result<()> {
-        // Get all RELATED edges connected to from_id (excluding edges to to_id)
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT from_id, to_id, strength, rel_type, created_at
-             FROM graph_edges
-             WHERE (from_id = ?1 OR to_id = ?1)
-               AND edge_type = 'related'
-               AND from_id != ?2 AND to_id != ?2",
+                "SELECT from_id, to_id, strength, rel_type
+                 FROM graph_edges
+                 WHERE (from_id = ?1 OR to_id = ?1)
+                   AND edge_type = 'related'
+                   AND from_id != ?2 AND to_id != ?2",
             )
             .map_err(|e| SandError::Database(format!("Failed to prepare transfer query: {}", e)))?;
 
-        let edges: Vec<(String, f64, String, i64)> = stmt
+        let edges: Vec<(String, f64, String)> = stmt
             .query_map(params![from_id, to_id], |row| {
                 let fid: String = row.get(0)?;
                 let tid: String = row.get(1)?;
                 let neighbor = if fid == from_id { tid } else { fid };
-                Ok((neighbor, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((neighbor, row.get(2)?, row.get(3)?))
             })
             .map_err(|e| SandError::Database(format!("Failed to query edges for transfer: {}", e)))?
             .filter_map(|r| match r {
@@ -329,8 +354,7 @@ impl GraphStore {
             })
             .collect();
 
-        // Create edges on the new node
-        for (neighbor, strength, rel_type, _) in &edges {
+        for (neighbor, strength, rel_type) in &edges {
             if let Err(e) = self.add_related_edge(to_id, neighbor, *strength, rel_type) {
                 tracing::warn!("transfer edge to {} failed: {}", neighbor, e);
             }
@@ -339,70 +363,33 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Detect triangles of RELATED items (for clustering).
-    /// Returns sets of 3 item IDs that form triangles.
-    pub fn detect_clusters(&self) -> Result<Vec<(String, String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "WITH biedges AS (
-                SELECT from_id AS a, to_id AS b FROM graph_edges WHERE edge_type = 'related'
-                UNION ALL
-                SELECT to_id AS a, from_id AS b FROM graph_edges WHERE edge_type = 'related'
-            )
-            SELECT DISTINCT e1.a, e1.b, e2.b
-            FROM biedges e1
-            JOIN biedges e2 ON e1.b = e2.a
-            JOIN biedges e3 ON e2.b = e3.a AND e3.b = e1.a
-            WHERE e1.a < e1.b AND e1.b < e2.b
-            LIMIT 50",
-            )
-            .map_err(|e| SandError::Database(format!("Failed to detect clusters: {}", e)))?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| SandError::Database(format!("Failed to read clusters: {}", e)))?;
-
-        let mut clusters = Vec::new();
-        for r in rows.flatten() {
-            clusters.push(r);
-        }
-
-        Ok(clusters)
-    }
-
-    /// Get 1-hop neighbors grouped by source ID.
-    ///
-    /// For each input ID, returns a list of neighbor IDs from RELATED or SUPERSEDES edges.
-    /// Input IDs are excluded from results.
+    /// Get deduplicated 1-hop live neighbors grouped by source ID.
     pub fn get_neighbors_mapped(
         &self,
         ids: &[&str],
         min_strength: f64,
-    ) -> Result<std::collections::HashMap<String, Vec<String>>> {
+    ) -> Result<HashMap<String, Vec<String>>> {
         if ids.is_empty() {
-            return Ok(std::collections::HashMap::new());
+            return Ok(HashMap::new());
         }
 
-        let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{}", i)).collect();
+        let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
         let ph = placeholders.join(",");
         let strength_idx = ids.len() + 1;
 
         let sql = format!(
             "SELECT
-                CASE WHEN from_id IN ({ph}) THEN from_id ELSE to_id END AS source,
-                CASE WHEN from_id IN ({ph}) THEN to_id ELSE from_id END AS neighbor,
-                strength
-             FROM graph_edges
-             WHERE (from_id IN ({ph}) OR to_id IN ({ph}))
-               AND edge_type IN ('related', 'supersedes')
-               AND strength >= ?{strength_idx}
+                CASE WHEN e.from_id IN ({ph}) THEN e.from_id ELSE e.to_id END AS source,
+                CASE WHEN e.from_id IN ({ph}) THEN e.to_id ELSE e.from_id END AS neighbor
+             FROM graph_edges e
+             WHERE (e.from_id IN ({ph}) OR e.to_id IN ({ph}))
+               AND e.edge_type IN ('related', 'supersedes')
+               AND e.strength >= ?{strength_idx}
+               AND EXISTS (
+                   SELECT 1 FROM graph_nodes gn
+                   WHERE gn.id = CASE WHEN e.from_id IN ({ph}) THEN e.to_id ELSE e.from_id END
+               )
+             ORDER BY e.strength DESC
              LIMIT 500"
         );
 
@@ -412,7 +399,7 @@ impl GraphStore {
 
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         for id in ids {
-            param_values.push(Box::new(id.to_string()));
+            param_values.push(Box::new((*id).to_string()));
         }
         param_values.push(Box::new(min_strength));
 
@@ -425,25 +412,25 @@ impl GraphStore {
             })
             .map_err(|e| SandError::Database(format!("Failed to query neighbors_mapped: {}", e)))?;
 
-        let input_set: std::collections::HashSet<&str> = ids.iter().copied().collect();
-        let mut map: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
+        let input_set: HashSet<&str> = ids.iter().copied().collect();
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
 
         for row in rows {
             let (source, neighbor) = row.map_err(|e| {
                 SandError::Database(format!("Failed to read neighbor_mapped: {}", e))
             })?;
             if !input_set.contains(neighbor.as_str()) {
-                map.entry(source).or_default().push(neighbor);
+                let entry = map.entry(source).or_default();
+                if !entry.contains(&neighbor) {
+                    entry.push(neighbor);
+                }
             }
         }
 
         Ok(map)
     }
 
-    /// Migrate all graph nodes from one project ID to another.
-    ///
-    /// Used when a project's ID changes (e.g., UUID→git root commit hash).
+    /// Migrate all graph nodes from `old_id` to `new_id`.
     pub fn migrate_project_id(&self, old_id: &str, new_id: &str) -> Result<usize> {
         let updated = self
             .conn
@@ -461,6 +448,62 @@ impl GraphStore {
         }
         Ok(updated)
     }
+
+    /// Export all graph edges for `sand export`.
+    pub fn export_edges(&self) -> Result<Vec<ExportEdge>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT from_id, to_id, edge_type, strength, rel_type, count, last_at, created_at
+                 FROM graph_edges
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| SandError::Database(format!("Failed to export edges: {}", e)))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ExportEdge {
+                    from_id: row.get(0)?,
+                    to_id: row.get(1)?,
+                    edge_type: row.get(2)?,
+                    strength: row.get(3)?,
+                    rel_type: row.get(4)?,
+                    count: row.get(5)?,
+                    last_at: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })
+            .map_err(|e| SandError::Database(format!("Failed to export edges: {}", e)))?;
+
+        let mut edges = Vec::new();
+        for row in rows {
+            edges
+                .push(row.map_err(|e| SandError::Database(format!("Failed to read edge: {}", e)))?);
+        }
+        Ok(edges)
+    }
+
+    /// Import a single graph edge (idempotent via `INSERT OR IGNORE`).
+    pub fn import_edge(&self, edge: &ExportEdge) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO graph_edges
+                 (from_id, to_id, edge_type, strength, rel_type, count, last_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    edge.from_id,
+                    edge.to_id,
+                    edge.edge_type,
+                    edge.strength,
+                    edge.rel_type,
+                    edge.count,
+                    edge.last_at,
+                    edge.created_at,
+                ],
+            )
+            .map_err(|e| SandError::Database(format!("Failed to import edge: {}", e)))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -474,44 +517,38 @@ mod tests {
     }
 
     #[test]
-    fn test_get_neighbors_excludes_input_ids() {
-        // Fix #7: get_neighbors should never return an input ID as a neighbor
+    fn test_get_neighbors_excludes_input_ids_and_deduplicates() {
         let graph = open_test_graph();
         let now = chrono::Utc::now().timestamp();
-        graph.add_node("A", Some("proj"), now).unwrap();
-        graph.add_node("B", Some("proj"), now).unwrap();
-        graph.add_node("C", Some("proj"), now).unwrap();
+        for id in ["A", "B", "C"] {
+            graph.add_node(id, Some("proj"), now).unwrap();
+        }
 
-        // Create edges A-B, B-C
         graph.add_related_edge("A", "B", 0.9, "test").unwrap();
+        graph.add_related_edge("A", "C", 0.85, "test").unwrap();
         graph.add_related_edge("B", "C", 0.9, "test").unwrap();
+        // Reversed direction must not create a duplicate edge
+        graph.add_related_edge("C", "B", 0.9, "test").unwrap();
 
-        // Query neighbors for [A, B] — should only return C, not A or B
         let neighbors = graph.get_neighbors(&["A", "B"], 0.0).unwrap();
         let neighbor_ids: Vec<&str> = neighbors.iter().map(|(id, _, _)| id.as_str()).collect();
-        assert!(neighbor_ids.contains(&"C"));
-        assert!(!neighbor_ids.contains(&"A"));
-        assert!(!neighbor_ids.contains(&"B"));
+        assert_eq!(neighbor_ids, vec!["C"]);
     }
 
     #[test]
     fn test_co_access_normalized_direction() {
-        // Fix #8: co-access edges should be normalized so (A,B) and (B,A) don't create duplicates
         let graph = open_test_graph();
         let now = chrono::Utc::now().timestamp();
         graph.add_node("Z", Some("proj"), now).unwrap();
         graph.add_node("A", Some("proj"), now).unwrap();
 
-        // Record co-access with Z before A (Z > A lexicographically)
         graph
             .record_co_access(&["Z".to_string(), "A".to_string()])
             .unwrap();
-        // Record again with reversed order
         graph
             .record_co_access(&["A".to_string(), "Z".to_string()])
             .unwrap();
 
-        // Should only have 1 edge with count=2 (not 2 edges with count=1 each)
         let count: i64 = graph
             .conn
             .query_row(
@@ -520,7 +557,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "Should have exactly 1 co-access edge");
+        assert_eq!(count, 1);
 
         let edge_count: i64 = graph
             .conn
@@ -530,59 +567,49 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(edge_count, 2, "Edge count should be 2 (incremented twice)");
+        assert_eq!(edge_count, 2);
     }
 
     #[test]
     fn test_transfer_edges_preserves_relationships() {
-        // Fix #6: transfer_edges should move edges from old node to new node
         let graph = open_test_graph();
         let now = chrono::Utc::now().timestamp();
-        graph.add_node("old", Some("proj"), now).unwrap();
-        graph.add_node("new", Some("proj"), now).unwrap();
-        graph.add_node("friend", Some("proj"), now).unwrap();
+        for id in ["old", "new", "friend"] {
+            graph.add_node(id, Some("proj"), now).unwrap();
+        }
 
         graph
             .add_related_edge("old", "friend", 0.9, "test")
             .unwrap();
-
-        // Transfer edges from old to new
         graph.transfer_edges("old", "new").unwrap();
 
-        // New node should now have edge to friend
         let neighbors = graph.get_neighbors(&["new"], 0.0).unwrap();
-        assert!(
-            !neighbors.is_empty(),
-            "New node should have inherited edges"
-        );
         let neighbor_ids: Vec<&str> = neighbors.iter().map(|(id, _, _)| id.as_str()).collect();
-        assert!(neighbor_ids.contains(&"friend"));
+        assert_eq!(neighbor_ids, vec!["friend"]);
     }
 
     #[test]
-    fn test_remove_node_preserves_incoming_supersedes() {
-        // Bug #4: remove_node should preserve incoming SUPERSEDES edges for lineage
+    fn test_remove_node_preserves_supersedes_without_leaking_dead_neighbors() {
         let graph = open_test_graph();
         let now = chrono::Utc::now().timestamp();
         graph.add_node("new", Some("proj"), now).unwrap();
         graph.add_node("old", Some("proj"), now).unwrap();
 
-        // the replace workflow: SUPERSEDES edge new -> old, then the old node goes
         graph.add_supersedes_edge("new", "old").unwrap();
         graph.remove_node("old").unwrap();
 
-        let edges: Vec<(String, String, String)> = graph
-            .conn
-            .prepare("SELECT from_id, to_id, edge_type FROM graph_edges")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            edges,
-            [("new".into(), "old".into(), "supersedes".into())],
-            "SUPERSEDES edge should be preserved"
+        // SUPERSEDES edge stays for provenance
+        let edges = graph.export_edges().unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].edge_type, "supersedes");
+
+        // Dead node "old" must not appear in live neighbor queries
+        assert!(graph.get_neighbors(&["new"], 0.0).unwrap().is_empty());
+        assert!(
+            graph
+                .get_neighbors_mapped(&["new"], 0.0)
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -590,23 +617,15 @@ mod tests {
     fn test_get_neighbors_mapped() {
         let graph = open_test_graph();
         let now = chrono::Utc::now().timestamp();
-        graph.add_node("A", Some("proj"), now).unwrap();
-        graph.add_node("B", Some("proj"), now).unwrap();
-        graph.add_node("C", Some("proj"), now).unwrap();
-        graph.add_node("D", Some("proj"), now).unwrap();
+        for id in ["A", "B", "C", "D"] {
+            graph.add_node(id, Some("proj"), now).unwrap();
+        }
 
         graph.add_related_edge("A", "C", 0.9, "test").unwrap();
         graph.add_related_edge("B", "D", 0.9, "test").unwrap();
 
         let map = graph.get_neighbors_mapped(&["A", "B"], 0.0).unwrap();
-
-        // A should have C as neighbor, B should have D
-        assert!(map.get("A").unwrap().contains(&"C".to_string()));
-        assert!(map.get("B").unwrap().contains(&"D".to_string()));
-        // Input IDs should not appear as neighbors
-        for neighbors in map.values() {
-            assert!(!neighbors.contains(&"A".to_string()));
-            assert!(!neighbors.contains(&"B".to_string()));
-        }
+        assert_eq!(map.get("A").unwrap(), &vec!["C".to_string()]);
+        assert_eq!(map.get("B").unwrap(), &vec!["D".to_string()]);
     }
 }

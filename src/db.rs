@@ -1,199 +1,131 @@
-//! Database module using LanceDB for vector storage
+//! Database module backed by a single-file SQLite database (`sand.db`).
 //!
-//! Provides a simple interface for storing and searching items
-//! using LanceDB's native vector search capabilities.
+//! Stores items, chunks, raw `f32` vector embeddings, and FTS5 full-text indexes
+//! in one ACID SQLite file alongside the graph, consolidation queue, and project table.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-/// Sanitize a string value for use in LanceDB SQL filter expressions.
-///
-/// LanceDB uses DataFusion as its SQL engine. Since `only_if()` doesn't support
-/// parameterized queries, we must escape string literals. This function handles:
-/// - Null bytes: stripped (could truncate strings in some parsers)
-/// - Backslashes: escaped to prevent escape sequence injection
-/// - Single quotes: doubled per SQL standard
-/// - Semicolons: stripped to prevent statement injection
-/// - Comment sequences: `--`, `/*`, and `*/` stripped to prevent comment injection
-fn sanitize_sql_string(s: &str) -> String {
-    s.replace('\0', "")
-        .replace('\\', "\\\\")
-        .replace('\'', "''")
-        .replace(';', "")
-        .replace("--", "")
-        .replace("/*", "")
-        .replace("*/", "")
-}
+use chrono::{TimeZone, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use tracing::{debug, info};
 
-/// Validate that a string looks like a valid item/project ID (UUID hex + hyphens).
-/// Returns true if the string only contains safe characters for SQL interpolation.
-/// Use this as an additional guard before `sanitize_sql_string` for ID fields.
+use crate::boost_similarity;
+use crate::chunker::{ChunkingConfig, ContentType, chunk_content};
+use crate::embedder::{Embedder, EmbeddingModel};
+use crate::error::{Result, SandError};
+use crate::item::{Chunk, ConflictInfo, Item, SearchResult, StoreResult};
+
+/// Threshold for auto-chunking (in characters).
+const CHUNK_THRESHOLD: usize = 1000;
+
+/// Cosine similarity threshold for conflict detection.
+const CONFLICT_SIMILARITY_THRESHOLD: f32 = 0.85;
+
+/// Maximum number of conflicts to return on store.
+const CONFLICT_SEARCH_LIMIT: usize = 5;
+
+/// Maximum number of chunks per item to bound embedding time.
+const MAX_CHUNKS_PER_ITEM: usize = 200;
+
+/// Maximum number of chunks to embed in a single forward pass.
+const EMBEDDING_BATCH_SIZE: usize = 32;
+
+/// Minimum cosine similarity for pure vector search candidates.
+/// FTS5 keyword hits are always unioned in regardless of vector rank.
+const DEFAULT_MIN_COSINE: f32 = 0.25;
+
+/// Maximum additive FTS5 BM25 boost applied to cosine similarity scores.
+const FTS_BOOST_MAX: f32 = 0.12;
+
+/// Power-law exponent for BM25 score normalization.
+const FTS_GAMMA: f32 = 2.0;
+
+/// Current SQLite schema version.
+const SCHEMA_VERSION: &str = "3";
+
+/// Validate that a string looks like a valid item/project ID (hex + hyphens, <= 64 chars).
 pub fn is_valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-use arrow_array::{
-    Array, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array, RecordBatch,
-    RecordBatchIterator, RecordBatchReader, StringArray,
-};
-use arrow_schema::{DataType, Field, Schema};
-use chrono::{TimeZone, Utc};
-use futures::TryStreamExt;
-use lancedb::Table;
-use lancedb::connect;
-use lancedb::index::scalar::FullTextSearchQuery;
-use lancedb::query::{ExecutableQuery, QueryBase};
-use tracing::{debug, info};
-
-use crate::boost_similarity;
-use crate::chunker::{ChunkingConfig, chunk_content};
-use crate::document::ContentType;
-use crate::embedder::Embedder;
-use crate::error::{Result, SandError};
-use crate::item::{Chunk, ConflictInfo, Item, ItemFilters, SearchResult, StoreResult};
-
-/// Threshold for auto-chunking (in characters)
-const CHUNK_THRESHOLD: usize = 1000;
-
-/// Similarity threshold for conflict detection
-const CONFLICT_SIMILARITY_THRESHOLD: f32 = 0.85;
-
-/// Maximum number of conflicts to return
-const CONFLICT_SEARCH_LIMIT: usize = 5;
-
-/// Maximum number of chunks per item to prevent CPU exhaustion during embedding.
-/// With default config (800 char chunks), 1MB content produces ~1250 chunks.
-/// Cap at 200 to bound embedding time while covering most legitimate content.
-const MAX_CHUNKS_PER_ITEM: usize = 200;
-
-/// Maximum number of chunks to embed in a single model forward pass.
-/// Bounds peak memory usage while still batching efficiently.
-const EMBEDDING_BATCH_SIZE: usize = 32;
-
-/// Maximum additive FTS boost applied to vector similarity scores.
-/// The top FTS result (by BM25 score) gets this full boost after power-law scaling.
-/// Grid-searched in Sediment, before sand changed its ranking, over [0.04, 0.12] × γ [1.0, 4.0];
-/// 0.12 gave the best composite score (R@1=45.5%, R@5=78.0%, MRR=59.3%, nDCG@5=57.4%).
-const FTS_BOOST_MAX: f32 = 0.12;
-
-/// Power-law exponent for BM25 score normalization.
-/// γ=1.0 is linear (uniform boost distribution), higher values concentrate
-/// boost on top FTS hits. γ=2.0 balances R@1 precision with R@5/MRR breadth.
-/// Higher γ (e.g. 4.0) improves R@1 by +0.5pp but costs -4pp R@5.
-const FTS_GAMMA: f32 = 2.0;
-
-/// Row count threshold below which vector search bypasses the index (brute-force).
-/// Brute-force is both faster and more accurate for small tables.
-const VECTOR_INDEX_THRESHOLD: usize = 5000;
-
-/// Database wrapper for LanceDB
-pub struct Database {
-    db: lancedb::Connection,
-    embedder: Arc<Embedder>,
-    project_id: Option<String>,
-    items_table: Option<Table>,
-    chunks_table: Option<Table>,
-    /// FTS boost parameters — overridable via env vars in bench builds only.
-    fts_boost_max: f32,
-    fts_gamma: f32,
-}
-
-/// Database statistics
+/// Database statistics.
 #[derive(Debug, Default, Clone)]
 pub struct DatabaseStats {
     pub item_count: usize,
     pub chunk_count: usize,
 }
 
-/// Current schema version. Increment when making breaking schema changes.
-const SCHEMA_VERSION: i32 = 2;
-
-// Arrow schema builders
-fn item_schema(dim: usize) -> Schema {
-    Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("content", DataType::Utf8, false),
-        Field::new("project_id", DataType::Utf8, true),
-        Field::new("is_chunked", DataType::Boolean, false),
-        Field::new("created_at", DataType::Int64, false), // Unix timestamp
-        Field::new(
-            "vector",
-            DataType::FixedSizeList(
-                Arc::new(Field::new("item", DataType::Float32, true)),
-                dim as i32,
-            ),
-            false,
-        ),
-    ])
+/// Flat packed in-memory vector cache for fast exact cosine search.
+struct VectorCache {
+    data_version: i64,
+    dim: usize,
+    item_ids: Vec<String>,
+    item_vectors: Vec<f32>,
+    chunk_ids: Vec<String>,
+    chunk_item_ids: Vec<String>,
+    chunk_vectors: Vec<f32>,
 }
 
-fn chunk_schema(dim: usize) -> Schema {
-    Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("item_id", DataType::Utf8, false),
-        Field::new("chunk_index", DataType::Int32, false),
-        Field::new("content", DataType::Utf8, false),
-        Field::new("context", DataType::Utf8, true),
-        Field::new(
-            "vector",
-            DataType::FixedSizeList(
-                Arc::new(Field::new("item", DataType::Float32, true)),
-                dim as i32,
-            ),
-            false,
-        ),
-    ])
+/// Single-file SQLite database for items, chunks, vectors, and FTS5.
+pub struct Database {
+    conn: Connection,
+    path: PathBuf,
+    project_id: Option<String>,
+    fts_boost_max: f32,
+    fts_gamma: f32,
+    cache: Option<VectorCache>,
+    cache_dirty: bool,
 }
 
 impl Database {
-    /// Open or create a database with a pre-existing embedder.
+    /// Open or create the SQLite database at `path` (no embedder loaded).
     ///
-    /// This constructor is useful for connection pooling scenarios where
-    /// the expensive embedder should be loaded once and shared across
-    /// multiple database connections.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the database directory
-    /// * `project_id` - Optional project ID for scoped operations
-    /// * `embedder` - Shared embedder instance
-    pub async fn open_with_embedder(
-        path: impl Into<PathBuf>,
-        project_id: Option<String>,
-        embedder: Arc<Embedder>,
-    ) -> Result<Self> {
-        let path = path.into();
-        info!("Opening database at {:?}", path);
+    /// If `path` is an existing LanceDB directory from pre-SQLite versions, returns a
+    /// helpful migration error instead of corrupting it.
+    pub fn open(path: impl Into<PathBuf>, project_id: Option<String>) -> Result<Self> {
+        let mut path = path.into();
 
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent() {
+        if path.is_dir() {
+            if path.join("items.lance").exists() {
+                return Err(SandError::Database(format!(
+                    "{} is a legacy LanceDB store; sand now uses single-file SQLite. \
+                     Export with an older sand version (`sand export`) and import into a new SQLite file with `sand import`.",
+                    path.display()
+                )));
+            }
+            path = path.join("sand.db");
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| {
                 SandError::Database(format!("Failed to create database directory: {}", e))
             })?;
         }
 
-        let db = connect(path.to_str().ok_or_else(|| {
-            SandError::Database("Database path contains invalid UTF-8".to_string())
-        })?)
-        // create tables as lancedb 0.17 did, so sand 0.6.0 and sediment 0.5.1 can read them
-        .database_options(
-            &lancedb::database::listing::ListingDatabaseOptions::builder()
-                .data_storage_version(lancedb::connection::LanceFileVersion::V2_0)
-                .enable_v2_manifest_paths(false)
-                .build(),
-        )
-        .execute()
-        .await
-        .map_err(|e| SandError::Database(format!("Failed to connect to database: {}", e)))?;
+        let conn = Connection::open(&path)
+            .map_err(|e| SandError::Database(format!("Failed to open database: {}", e)))?;
 
-        // In bench builds, allow overriding FTS params via environment variables
-        // for parameter sweeps. Production builds always use the compiled defaults.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| SandError::Database(format!("Failed to configure SQLite: {}", e)))?;
+
+        init_schema(&conn)?;
+
         #[cfg(feature = "bench")]
         let (fts_boost_max, fts_gamma) = {
-            let boost = crate::setting("FTS_BOOST_MAX")
+            let boost = std::env::var("SAND_FTS_BOOST_MAX")
+                .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(FTS_BOOST_MAX);
-            let gamma = crate::setting("FTS_GAMMA")
+            let gamma = std::env::var("SAND_FTS_GAMMA")
+                .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(FTS_GAMMA);
             (boost, gamma)
@@ -201,515 +133,103 @@ impl Database {
         #[cfg(not(feature = "bench"))]
         let (fts_boost_max, fts_gamma) = (FTS_BOOST_MAX, FTS_GAMMA);
 
-        let mut database = Self {
-            db,
-            embedder,
+        Ok(Self {
+            conn,
+            path,
             project_id,
-            items_table: None,
-            chunks_table: None,
             fts_boost_max,
             fts_gamma,
-        };
-
-        database.ensure_tables().await?;
-        database.ensure_vector_index().await?;
-
-        Ok(database)
+            cache: None,
+            cache_dirty: true,
+        })
     }
 
-    /// Get the current project ID
+    /// Borrow the underlying SQLite connection.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Path to the SQLite database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Current project ID context.
     pub fn project_id(&self) -> Option<&str> {
         self.project_id.as_deref()
     }
 
-    /// Ensure all required tables exist, migrating schema if needed
-    async fn ensure_tables(&mut self) -> Result<()> {
-        // Check for existing tables
-        let mut table_names = self
-            .db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to list tables: {}", e)))?;
-
-        // Recover from interrupted migration if staging table exists
-        if table_names.contains(&"items_migrated".to_string()) {
-            info!("Detected interrupted migration, recovering...");
-            self.recover_interrupted_migration(&table_names).await?;
-            // Re-fetch table names after recovery
-            table_names = self
-                .db
-                .table_names()
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to list tables: {}", e)))?;
-        }
-
-        // Check if migration is needed (items table exists but has old schema)
-        if table_names.contains(&"items".to_string()) {
-            let needs_migration = self.check_needs_migration().await?;
-            if needs_migration {
-                info!("Migrating database schema to version {}", SCHEMA_VERSION);
-                self.migrate_schema().await?;
-            }
-        }
-
-        // Items table
-        if table_names.contains(&"items".to_string()) {
-            self.items_table = Some(
-                self.db
-                    .open_table("items")
-                    .execute()
-                    .await
-                    .map_err(|e| SandError::Database(format!("Failed to open items: {}", e)))?,
-            );
-        }
-
-        // Chunks table
-        if table_names.contains(&"chunks".to_string()) {
-            self.chunks_table =
-                Some(
-                    self.db.open_table("chunks").execute().await.map_err(|e| {
-                        SandError::Database(format!("Failed to open chunks: {}", e))
-                    })?,
-                );
-        }
-
-        Ok(())
+    /// Read the embedding model name recorded in the `meta` table, if any.
+    pub fn recorded_model(&self) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'embedding_model'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| SandError::Database(format!("Failed to read model metadata: {}", e)))
     }
 
-    /// Check if the database needs migration by checking for old schema columns
-    async fn check_needs_migration(&self) -> Result<bool> {
-        let table =
-            self.db.open_table("items").execute().await.map_err(|e| {
-                SandError::Database(format!("Failed to open items for check: {}", e))
-            })?;
+    /// Verify that `model` matches the model recorded in `meta`, or record it if the DB is empty.
+    pub fn ensure_model(&self, model: EmbeddingModel) -> Result<()> {
+        let active = model.name();
+        let active_dim = model.embedding_dim().to_string();
 
-        let schema = table
-            .schema()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to get schema: {}", e)))?;
-
-        // Old schema has 'tags' column, new schema doesn't
-        let has_tags = schema.fields().iter().any(|f| f.name() == "tags");
-        Ok(has_tags)
-    }
-
-    /// Recover from an interrupted migration.
-    ///
-    /// The staging table `items_migrated` indicates a migration was in progress.
-    /// We determine the state and recover:
-    /// - Case A: `items_migrated` exists, `items` does not → migration completed
-    ///   but cleanup didn't finish. Copy data to new `items`, drop staging.
-    /// - Case B: both exist, `items` has old schema (has `tags`) → migration never
-    ///   completed. Drop staging (old data is still intact), migration will re-run.
-    /// - Case C: both exist, `items` has new schema → migration completed but
-    ///   staging cleanup didn't finish. Just drop staging.
-    async fn recover_interrupted_migration(&mut self, table_names: &[String]) -> Result<()> {
-        let has_items = table_names.contains(&"items".to_string());
-
-        if !has_items {
-            // Case A: items was dropped, items_migrated has the data
-            info!("Recovery case A: restoring items from items_migrated");
-            let staging = self
-                .db
-                .open_table("items_migrated")
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to open staging table: {}", e)))?;
-
-            let results = staging
-                .query()
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Recovery query failed: {}", e)))?
-                .try_collect::<Vec<_>>()
-                .await
-                .map_err(|e| SandError::Database(format!("Recovery collect failed: {}", e)))?;
-
-            let dim = self.embedder.dimension();
-            let schema = Arc::new(item_schema(dim));
-            let new_table = self
-                .db
-                .create_empty_table("items", schema.clone())
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to create items table: {}", e)))?;
-
-            if !results.is_empty() {
-                let batches = RecordBatchIterator::new(results.into_iter().map(Ok), schema);
-                new_table
-                    .add(Box::new(batches) as Box<dyn RecordBatchReader + Send>)
-                    .execute()
-                    .await
-                    .map_err(|e| SandError::Database(format!("Failed to restore items: {}", e)))?;
-            }
-
-            self.db
-                .drop_table("items_migrated", &[])
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to drop staging table: {}", e)))?;
-            info!("Recovery case A completed");
-        } else {
-            // Both exist — check if items has old or new schema
-            let has_old_schema = self.check_needs_migration().await?;
-
-            if has_old_schema {
-                // Case B: migration never completed, old data intact. Drop staging.
-                info!("Recovery case B: dropping incomplete staging table");
-                self.db
-                    .drop_table("items_migrated", &[])
-                    .await
-                    .map_err(|e| {
-                        SandError::Database(format!("Failed to drop staging table: {}", e))
-                    })?;
-                // Migration will re-run in ensure_tables
+        if let Some(stored) = self.recorded_model()? {
+            if stored != active {
+                let count: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                    .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
+                if count > 0 {
+                    return Err(SandError::Database(format!(
+                        "Database was indexed with embedding model '{stored}', \
+                         but active model is '{active}'. Set SAND_EMBEDDING_MODEL={stored}, \
+                         or re-embed via `sand export` and `sand import` into a fresh database."
+                    )));
+                }
             } else {
-                // Case C: migration completed, just cleanup staging
-                info!("Recovery case C: dropping leftover staging table");
-                self.db
-                    .drop_table("items_migrated", &[])
-                    .await
-                    .map_err(|e| {
-                        SandError::Database(format!("Failed to drop staging table: {}", e))
-                    })?;
+                return Ok(());
             }
         }
 
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_model', ?1)",
+                [active],
+            )
+            .map_err(|e| SandError::Database(format!("Failed to write model metadata: {}", e)))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('embedding_dim', ?1)",
+                [&active_dim],
+            )
+            .map_err(|e| SandError::Database(format!("Failed to write dim metadata: {}", e)))?;
         Ok(())
-    }
-
-    /// Migrate from old schema to new schema using atomic staging table pattern.
-    ///
-    /// Steps:
-    /// 1. Read all rows from old "items" table
-    /// 2. Convert to new schema
-    /// 3. Verify row counts match
-    /// 4. Create "items_migrated" staging table with new data
-    /// 5. Verify staging row count
-    /// 6. Drop old "items" (data safe in staging)
-    /// 7. Create new "items" from staging data
-    /// 8. Drop staging table
-    ///
-    /// If crash occurs at any point, `recover_interrupted_migration` handles it.
-    async fn migrate_schema(&mut self) -> Result<()> {
-        info!("Starting schema migration...");
-
-        // Step 1: Read all items from old table
-        let old_table = self
-            .db
-            .open_table("items")
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to open old items: {}", e)))?;
-
-        let results = old_table
-            .query()
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Migration query failed: {}", e)))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| SandError::Database(format!("Migration collect failed: {}", e)))?;
-
-        // Step 2: Convert to new format
-        let mut new_batches = Vec::new();
-        for batch in &results {
-            let converted = self.convert_batch_to_new_schema(batch)?;
-            new_batches.push(converted);
-        }
-
-        // Step 3: Verify row counts
-        let old_count: usize = results.iter().map(|b| b.num_rows()).sum();
-        let new_count: usize = new_batches.iter().map(|b| b.num_rows()).sum();
-        if old_count != new_count {
-            return Err(SandError::Database(format!(
-                "Migration row count mismatch: old={}, new={}",
-                old_count, new_count
-            )));
-        }
-        info!("Migrating {} items to new schema", old_count);
-
-        // Step 4: Drop stale staging table if exists (from previous failed attempt)
-        let table_names = self
-            .db
-            .table_names()
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to list tables: {}", e)))?;
-        if table_names.contains(&"items_migrated".to_string()) {
-            self.db
-                .drop_table("items_migrated", &[])
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to drop stale staging: {}", e)))?;
-        }
-
-        // Step 5: Create staging table with migrated data
-        let dim = self.embedder.dimension();
-        let schema = Arc::new(item_schema(dim));
-        let staging_table = self
-            .db
-            .create_empty_table("items_migrated", schema.clone())
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to create staging table: {}", e)))?;
-
-        if !new_batches.is_empty() {
-            let batches = RecordBatchIterator::new(new_batches.into_iter().map(Ok), schema.clone());
-            staging_table
-                .add(Box::new(batches) as Box<dyn RecordBatchReader + Send>)
-                .execute()
-                .await
-                .map_err(|e| {
-                    SandError::Database(format!("Failed to insert into staging: {}", e))
-                })?;
-        }
-
-        // Step 6: Verify staging row count
-        let staging_count = staging_table
-            .count_rows(None)
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to count staging rows: {}", e)))?;
-        if staging_count != old_count {
-            // Staging is incomplete — drop it and bail
-            let _ = self.db.drop_table("items_migrated", &[]).await;
-            return Err(SandError::Database(format!(
-                "Staging row count mismatch: expected {}, got {}",
-                old_count, staging_count
-            )));
-        }
-
-        // Step 7: Drop old items (data is safe in staging)
-        self.db
-            .drop_table("items", &[])
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to drop old items table: {}", e)))?;
-
-        // Step 8: Create new items from staging data
-        let staging_data = staging_table
-            .query()
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to read staging: {}", e)))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to collect staging: {}", e)))?;
-
-        let new_table = self
-            .db
-            .create_empty_table("items", schema.clone())
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to create new items table: {}", e)))?;
-
-        if !staging_data.is_empty() {
-            let batches = RecordBatchIterator::new(staging_data.into_iter().map(Ok), schema);
-            new_table
-                .add(Box::new(batches) as Box<dyn RecordBatchReader + Send>)
-                .execute()
-                .await
-                .map_err(|e| {
-                    SandError::Database(format!("Failed to insert migrated items: {}", e))
-                })?;
-        }
-
-        // Step 9: Drop staging table (cleanup)
-        self.db
-            .drop_table("items_migrated", &[])
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to drop staging table: {}", e)))?;
-
-        info!("Schema migration completed successfully");
-        Ok(())
-    }
-
-    /// Convert a batch from old schema to new schema
-    fn convert_batch_to_new_schema(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let schema = Arc::new(item_schema(self.embedder.dimension()));
-
-        // Extract columns from old batch (handle missing columns gracefully)
-        let id_col = batch
-            .column_by_name("id")
-            .ok_or_else(|| SandError::Database("Missing id column".to_string()))?
-            .clone();
-
-        let content_col = batch
-            .column_by_name("content")
-            .ok_or_else(|| SandError::Database("Missing content column".to_string()))?
-            .clone();
-
-        let project_id_col = batch
-            .column_by_name("project_id")
-            .ok_or_else(|| SandError::Database("Missing project_id column".to_string()))?
-            .clone();
-
-        let is_chunked_col = batch
-            .column_by_name("is_chunked")
-            .ok_or_else(|| SandError::Database("Missing is_chunked column".to_string()))?
-            .clone();
-
-        let created_at_col = batch
-            .column_by_name("created_at")
-            .ok_or_else(|| SandError::Database("Missing created_at column".to_string()))?
-            .clone();
-
-        let vector_col = batch
-            .column_by_name("vector")
-            .ok_or_else(|| SandError::Database("Missing vector column".to_string()))?
-            .clone();
-
-        RecordBatch::try_new(
-            schema,
-            vec![
-                id_col,
-                content_col,
-                project_id_col,
-                is_chunked_col,
-                created_at_col,
-                vector_col,
-            ],
-        )
-        .map_err(|e| SandError::Database(format!("Failed to create migrated batch: {}", e)))
-    }
-
-    /// Ensure vector and FTS indexes exist on tables with enough rows.
-    ///
-    /// LanceDB requires at least 256 rows before creating a vector index.
-    /// Once created, the vector index converts brute-force scans to HNSW/IVF-PQ.
-    /// The FTS index enables full-text search for hybrid retrieval.
-    async fn ensure_vector_index(&self) -> Result<()> {
-        const MIN_ROWS_FOR_INDEX: usize = 256;
-
-        for (name, table_opt) in [("items", &self.items_table), ("chunks", &self.chunks_table)] {
-            if let Some(table) = table_opt {
-                let row_count = table.count_rows(None).await.unwrap_or(0);
-
-                // Check existing indices
-                let indices = table.list_indices().await.unwrap_or_default();
-
-                // Vector index (requires 256+ rows)
-                if row_count >= MIN_ROWS_FOR_INDEX {
-                    let has_vector_index = indices
-                        .iter()
-                        .any(|idx| idx.columns.contains(&"vector".to_string()));
-
-                    if !has_vector_index {
-                        info!(
-                            "Creating vector index on {} table ({} rows)",
-                            name, row_count
-                        );
-                        match table
-                            .create_index(&["vector"], lancedb::index::Index::Auto)
-                            .execute()
-                            .await
-                        {
-                            Ok(_) => info!("Vector index created on {} table", name),
-                            Err(e) => {
-                                // Non-fatal: brute-force search still works
-                                tracing::warn!("Failed to create vector index on {}: {}", name, e);
-                            }
-                        }
-                    }
-                }
-
-                // FTS index on content column (no minimum row requirement).
-                // Search scans rows added after the index was built; `optimize_table` rebuilds it.
-                let has_fts_index = indices.iter().any(|idx| {
-                    idx.index_type == lancedb::index::IndexType::FTS
-                        && idx.columns.contains(&"content".to_string())
-                });
-                if row_count > 0 && !has_fts_index {
-                    match table
-                        .create_index(&["content"], fts_index())
-                        .replace(false)
-                        .execute()
-                        .await
-                    {
-                        Ok(_) => {
-                            info!("FTS index created on {} table ({} rows)", name, row_count)
-                        }
-                        Err(e) => {
-                            // Non-fatal: vector-only search still works
-                            tracing::warn!("Failed to create FTS index on {}: {}", name, e);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Get or create the items table
-    async fn get_items_table(&mut self) -> Result<&Table> {
-        if self.items_table.is_none() {
-            let schema = Arc::new(item_schema(self.embedder.dimension()));
-            let table = self
-                .db
-                .create_empty_table("items", schema)
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to create items table: {}", e)))?;
-            self.items_table = Some(table);
-        }
-        Ok(self.items_table.as_ref().unwrap())
-    }
-
-    /// Get or create the chunks table
-    async fn get_chunks_table(&mut self) -> Result<&Table> {
-        if self.chunks_table.is_none() {
-            let schema = Arc::new(chunk_schema(self.embedder.dimension()));
-            let table = self
-                .db
-                .create_empty_table("chunks", schema)
-                .execute()
-                .await
-                .map_err(|e| {
-                    SandError::Database(format!("Failed to create chunks table: {}", e))
-                })?;
-            self.chunks_table = Some(table);
-        }
-        Ok(self.chunks_table.as_ref().unwrap())
     }
 
     // ==================== Item Operations ====================
 
-    /// Store an item with automatic chunking for long content
+    /// Store an item with automatic chunking for long content.
     ///
-    /// An item without a `project_id` is stored as global.
-    ///
-    /// Returns a `StoreResult` containing the new item ID and any potential conflicts
-    /// (items with similarity >= 0.85 to the new content).
-    pub async fn store_item(&mut self, mut item: Item) -> Result<StoreResult> {
-        // Determine if we need to chunk (by character count, not byte count,
-        // so multi-byte UTF-8 content isn't prematurely chunked)
+    /// An item with `project_id: None` is stored as global.
+    /// Returns a `StoreResult` with the new item ID and any potential conflicts
+    /// (items with cosine similarity >= 0.85).
+    pub fn store_item(&mut self, mut item: Item, embedder: &Embedder) -> Result<StoreResult> {
+        self.ensure_model(embedder.model())?;
+
         let should_chunk = item.content.chars().count() > CHUNK_THRESHOLD;
         item.is_chunked = should_chunk;
 
-        // Generate item embedding
         let embedding_text = item.embedding_text();
-        let embedding = self.embedder.embed_document(&embedding_text)?;
-        item.embedding = embedding;
+        item.embedding = embedder.embed_document(&embedding_text)?;
 
-        // Store the item
-        let table = self.get_items_table().await?;
-        let batch = item_to_batch(&item)?;
-        let batches =
-            RecordBatchIterator::new(vec![Ok(batch)], Arc::new(item_schema(item.embedding.len())));
-
-        table
-            .add(Box::new(batches) as Box<dyn RecordBatchReader + Send>)
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to store item: {}", e)))?;
-
-        // If chunking is needed, create and store chunks with rollback on failure
-        if should_chunk {
+        let chunks = if should_chunk {
             let content_type = detect_content_type(&item.content);
             let config = ChunkingConfig::default();
             let mut chunk_results = chunk_content(&item.content, content_type, &config);
 
-            // Cap chunk count to prevent CPU exhaustion from pathological inputs
             if chunk_results.len() > MAX_CHUNKS_PER_ITEM {
                 tracing::warn!(
                     "Chunk count {} exceeds limit {}, truncating",
@@ -719,23 +239,44 @@ impl Database {
                 chunk_results.truncate(MAX_CHUNKS_PER_ITEM);
             }
 
-            if let Err(e) = self.store_chunks(&item.id, &chunk_results).await {
-                // Rollback: remove the parent item (and any partial chunks)
-                let _ = self.delete_item(&item.id).await;
-                return Err(e);
+            // Prepend chunk context (e.g. header path / function signature) when embedding
+            // so contextual structure improves chunk retrieval.
+            let embed_texts: Vec<String> = chunk_results
+                .iter()
+                .map(|cr| match &cr.context {
+                    Some(ctx) if !ctx.is_empty() => format!("{ctx}\n{}", cr.content),
+                    _ => cr.content.clone(),
+                })
+                .collect();
+            let refs: Vec<&str> = embed_texts.iter().map(String::as_str).collect();
+
+            let mut all_embeddings = Vec::with_capacity(refs.len());
+            for batch in refs.chunks(EMBEDDING_BATCH_SIZE) {
+                all_embeddings.extend(embedder.embed_document_batch(batch)?);
             }
 
-            debug!(
-                "Stored item: {} with {} chunks",
-                item.id,
-                chunk_results.len()
-            );
+            let mut built = Vec::with_capacity(chunk_results.len());
+            for (i, (cr, emb)) in chunk_results.into_iter().zip(all_embeddings).enumerate() {
+                let mut chunk = Chunk::new(&item.id, i, cr.content);
+                if let Some(ctx) = cr.context {
+                    chunk = chunk.with_context(ctx);
+                }
+                chunk.embedding = emb;
+                built.push(chunk);
+            }
+            built
         } else {
-            debug!("Stored item: {} (no chunking)", item.id);
-        }
+            Vec::new()
+        };
 
-        // Detect conflicts after storing (informational only, avoids TOCTOU race)
-        // Uses pre-computed embedding to avoid re-embedding the same content.
+        self.insert_item_and_chunks(&item, &chunks)?;
+
+        debug!(
+            "Stored item: {} ({} chunks)",
+            item.id,
+            if should_chunk { chunks.len() } else { 0 }
+        );
+
         let potential_conflicts = self
             .find_similar_items_by_vector(
                 &item.embedding,
@@ -743,7 +284,6 @@ impl Database {
                 CONFLICT_SIMILARITY_THRESHOLD,
                 CONFLICT_SEARCH_LIMIT,
             )
-            .await
             .unwrap_or_default();
 
         Ok(StoreResult {
@@ -752,776 +292,888 @@ impl Database {
         })
     }
 
-    /// Store chunks for an item using batched embedding and a single LanceDB write.
-    async fn store_chunks(
-        &mut self,
-        item_id: &str,
-        chunk_results: &[crate::chunker::ChunkResult],
-    ) -> Result<()> {
-        let embedder = self.embedder.clone();
-        let chunks_table = self.get_chunks_table().await?;
+    /// Insert a pre-embedded item and its chunks atomically in a single transaction.
+    pub fn insert_item_and_chunks(&mut self, item: &Item, chunks: &[Chunk]) -> Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| SandError::Database(format!("Failed to start transaction: {}", e)))?;
 
-        // Batch embed all chunks in sub-batches to bound memory
-        let chunk_texts: Vec<&str> = chunk_results.iter().map(|cr| cr.content.as_str()).collect();
-        let mut all_embeddings = Vec::with_capacity(chunk_texts.len());
-        for batch_start in (0..chunk_texts.len()).step_by(EMBEDDING_BATCH_SIZE) {
-            let batch_end = (batch_start + EMBEDDING_BATCH_SIZE).min(chunk_texts.len());
-            let batch_embeddings =
-                embedder.embed_document_batch(&chunk_texts[batch_start..batch_end])?;
-            all_embeddings.extend(batch_embeddings);
-        }
+        let emb_bytes = embedding_to_bytes(&item.embedding);
+        tx.execute(
+            "INSERT INTO items (id, content, project_id, is_chunked, created_at, embedding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                item.id,
+                item.content,
+                item.project_id,
+                item.is_chunked as i32,
+                item.created_at.timestamp(),
+                emb_bytes,
+            ],
+        )
+        .map_err(|e| SandError::Database(format!("Failed to store item: {}", e)))?;
 
-        // Build all chunks with their embeddings
-        let mut all_chunk_batches = Vec::with_capacity(chunk_results.len());
-        for (i, (chunk_result, embedding)) in chunk_results.iter().zip(all_embeddings).enumerate() {
-            let mut chunk = Chunk::new(item_id, i, &chunk_result.content);
-            if let Some(ctx) = &chunk_result.context {
-                chunk = chunk.with_context(ctx);
+        if !chunks.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO chunks (id, item_id, chunk_index, content, context, embedding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| {
+                    SandError::Database(format!("Failed to prepare chunk insert: {}", e))
+                })?;
+
+            for chunk in chunks {
+                let c_bytes = embedding_to_bytes(&chunk.embedding);
+                stmt.execute(params![
+                    chunk.id,
+                    chunk.item_id,
+                    chunk.chunk_index as i64,
+                    chunk.content,
+                    chunk.context,
+                    c_bytes,
+                ])
+                .map_err(|e| SandError::Database(format!("Failed to store chunk: {}", e)))?;
             }
-            chunk.embedding = embedding;
-            all_chunk_batches.push(chunk_to_batch(&chunk)?);
         }
 
-        // Single LanceDB write for all chunks
-        if !all_chunk_batches.is_empty() {
-            let schema = Arc::new(chunk_schema(embedder.dimension()));
-            let batches = RecordBatchIterator::new(all_chunk_batches.into_iter().map(Ok), schema);
-            chunks_table
-                .add(Box::new(batches) as Box<dyn RecordBatchReader + Send>)
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to store chunks: {}", e)))?;
-        }
+        tx.commit()
+            .map_err(|e| SandError::Database(format!("Failed to commit store: {}", e)))?;
 
+        self.cache_dirty = true;
         Ok(())
     }
 
-    /// Run a full-text search on the items table and return a map of item_id → BM25 score.
-    /// Returns None if FTS is unavailable (no index or query fails).
-    async fn fts_rank_items(
-        &self,
-        table: &Table,
-        query: &str,
-        limit: usize,
-    ) -> Option<std::collections::HashMap<String, f32>> {
-        let fts_query = FullTextSearchQuery::new(query.to_string())
-            .with_column("content".to_string())
-            .ok()?;
-
-        let fts_results = table
-            .query()
-            .full_text_search(fts_query)
-            .limit(limit)
-            .execute()
-            .await
-            .ok()?
-            .try_collect::<Vec<_>>()
-            .await
-            .ok()?;
-
-        let mut scores = std::collections::HashMap::new();
-        for batch in fts_results {
-            let ids = batch
-                .column_by_name("id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())?;
-            let bm25_scores = batch
-                .column_by_name("_score")
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>());
-            for i in 0..ids.len() {
-                if !ids.is_null(i) {
-                    let score = bm25_scores.map(|s| s.value(i)).unwrap_or(0.0);
-                    scores.insert(ids.value(i).to_string(), score);
-                }
-            }
-        }
-        Some(scores)
-    }
-
-    /// Search items by semantic similarity
-    pub async fn search_items(
+    /// Hybrid semantic + FTS5 BM25 search across items and chunks.
+    pub fn search_items(
         &mut self,
         query: &str,
         limit: usize,
-        filters: ItemFilters,
+        embedder: &Embedder,
     ) -> Result<Vec<SearchResult>> {
-        // Cap limit to prevent overflow in limit*2 and limit*3 multiplications below
+        self.ensure_model(embedder.model())?;
+        let query_embedding = embedder.embed_query(query)?;
+        self.search_items_with_embedding(query, &query_embedding, limit)
+    }
+
+    /// Core hybrid search using a pre-computed query embedding.
+    ///
+    /// Takes the union of top vector hits and top FTS5 BM25 keyword hits (for both
+    /// items and chunks) so exact identifier/keyword matches are never dropped.
+    pub fn search_items_with_embedding(
+        &mut self,
+        query: &str,
+        query_embedding: &[f32],
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
         let limit = limit.min(1000);
-        // Retry vector index creation if it failed previously
-        self.ensure_vector_index().await?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
 
-        // Generate query embedding
-        let query_embedding = self.embedder.embed_query(query)?;
-        let min_similarity = filters.min_similarity.unwrap_or(0.3);
+        self.refresh_cache(query_embedding.len())?;
 
-        // We need to search both items and chunks, then merge results
-        let mut results_map: std::collections::HashMap<String, (SearchResult, f32)> =
-            std::collections::HashMap::new();
+        // 1. Exact cosine scan over items
+        let vec_limit = (limit * 4).max(20);
+        let mut item_scores: HashMap<String, f32> = HashMap::new();
+        let mut item_vec_lookup: HashMap<String, usize> = HashMap::new();
 
-        // Search items table directly (for non-chunked items and chunked items)
-        if let Some(table) = &self.items_table {
-            let row_count = table.count_rows(None).await.unwrap_or(0);
-            let base_query = table
-                .vector_search(query_embedding.clone())
-                .map_err(|e| SandError::Database(format!("Failed to build search: {}", e)))?;
-            let query_builder = if row_count < VECTOR_INDEX_THRESHOLD {
-                base_query.bypass_vector_index().limit(limit * 2)
-            } else {
-                base_query.refine_factor(10).limit(limit * 2)
-            };
-
-            let results = query_builder
-                .execute()
-                .await
-                .map_err(|e| SandError::Database(format!("Search failed: {}", e)))?
-                .try_collect::<Vec<_>>()
-                .await
-                .map_err(|e| SandError::Database(format!("Failed to collect results: {}", e)))?;
-
-            // Collect vector search results with similarity scores
-            let mut vector_items: Vec<(Item, f32)> = Vec::new();
-            for batch in results {
-                let items = batch_to_items(&batch)?;
-                let distances = batch
-                    .column_by_name("_distance")
-                    .and_then(|c| c.as_any().downcast_ref::<Float32Array>());
-
-                for (i, item) in items.into_iter().enumerate() {
-                    let distance = distances.map(|d| d.value(i)).unwrap_or(0.0);
-                    let similarity = 1.0 / (1.0 + distance);
-                    if similarity >= min_similarity {
-                        vector_items.push((item, similarity));
-                    }
+        if let Some(cache) = &self.cache
+            && cache.dim == query_embedding.len()
+            && !cache.item_ids.is_empty()
+        {
+            let dim = cache.dim;
+            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(cache.item_ids.len());
+            for (idx, chunk) in cache.item_vectors.chunks_exact(dim).enumerate() {
+                let sim = dot_product(query_embedding, chunk);
+                if sim >= DEFAULT_MIN_COSINE {
+                    scored.push((idx, sim));
                 }
             }
-
-            // Run FTS search for keyword-based ranking signal
-            let fts_ranking = self.fts_rank_items(table, query, limit * 2).await;
-
-            // Compute max BM25 score for normalization (once, before the loop)
-            let max_bm25 = fts_ranking
-                .as_ref()
-                .and_then(|scores| scores.values().cloned().reduce(f32::max))
-                .unwrap_or(1.0)
-                .max(f32::EPSILON);
-
-            // Apply additive FTS boost before project boosting.
-            // Uses BM25-normalized scores with power-law concentration:
-            //   boost = fts_boost_max * (bm25 / max_bm25)^gamma
-            // gamma > 1 concentrates boost on top FTS hits (like rank-based)
-            // while staying grounded in actual BM25 relevance scores.
-            for (item, similarity) in vector_items {
-                let fts_boost = fts_ranking.as_ref().map_or(0.0, |scores| {
-                    scores.get(&item.id).map_or(0.0, |&bm25_score| {
-                        self.fts_boost_max * (bm25_score / max_bm25).powf(self.fts_gamma)
-                    })
-                });
-                let boosted_similarity = boost_similarity(
-                    similarity + fts_boost,
-                    item.project_id.as_deref(),
-                    self.project_id.as_deref(),
-                );
-
-                let result = SearchResult::from_item(&item, boosted_similarity);
-                results_map
-                    .entry(item.id.clone())
-                    .or_insert((result, boosted_similarity));
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(vec_limit);
+            for (idx, sim) in scored {
+                item_scores.insert(cache.item_ids[idx].clone(), sim);
+            }
+            // Build lookup lazily only if needed for FTS-only union below
+            for (idx, id) in cache.item_ids.iter().enumerate() {
+                item_vec_lookup.insert(id.clone(), idx);
             }
         }
 
-        // Search chunks table (for chunked items)
-        if let Some(chunks_table) = &self.chunks_table {
-            let chunk_row_count = chunks_table.count_rows(None).await.unwrap_or(0);
-            let chunk_base_query = chunks_table
-                .vector_search(query_embedding)
-                .map_err(|e| SandError::Database(format!("Failed to build chunk search: {}", e)))?;
-            let chunk_results = if chunk_row_count < VECTOR_INDEX_THRESHOLD {
-                chunk_base_query.bypass_vector_index().limit(limit * 3)
-            } else {
-                chunk_base_query.refine_factor(10).limit(limit * 3)
-            }
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Chunk search failed: {}", e)))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to collect chunk results: {}", e)))?;
+        // 2. FTS5 BM25 search on items — union FTS-only hits into candidate set
+        let fts_scores = self.fts_rank_items(query, (limit * 2).max(10));
+        let max_item_bm25 = fts_scores
+            .values()
+            .copied()
+            .reduce(f32::max)
+            .unwrap_or(1.0)
+            .max(f32::EPSILON);
 
-            // Group chunks by item and find best chunk for each item
-            let mut chunk_matches: std::collections::HashMap<String, (String, f32)> =
-                std::collections::HashMap::new();
-
-            for batch in chunk_results {
-                let chunks = batch_to_chunks(&batch)?;
-                let distances = batch
-                    .column_by_name("_distance")
-                    .and_then(|c| c.as_any().downcast_ref::<Float32Array>());
-
-                for (i, chunk) in chunks.into_iter().enumerate() {
-                    let distance = distances.map(|d| d.value(i)).unwrap_or(0.0);
-                    let similarity = 1.0 / (1.0 + distance);
-
-                    if similarity < min_similarity {
-                        continue;
-                    }
-
-                    // Keep track of best matching chunk per item
-                    chunk_matches
-                        .entry(chunk.item_id.clone())
-                        .and_modify(|(content, best_sim)| {
-                            if similarity > *best_sim {
-                                *content = chunk.content.clone();
-                                *best_sim = similarity;
-                            }
+        if let Some(cache) = &self.cache
+            && cache.dim == query_embedding.len()
+        {
+            let dim = cache.dim;
+            for id in fts_scores.keys() {
+                item_scores.entry(id.clone()).or_insert_with(|| {
+                    item_vec_lookup
+                        .get(id)
+                        .map(|&idx| {
+                            let start = idx * dim;
+                            dot_product(query_embedding, &cache.item_vectors[start..start + dim])
+                                .max(0.0)
                         })
-                        .or_insert((chunk.content.clone(), similarity));
+                        .unwrap_or(0.0)
+                });
+            }
+        }
+
+        // 3. Batch-fetch candidate items and score with FTS boost + project scoping
+        let item_ids: Vec<&str> = item_scores.keys().map(String::as_str).collect();
+        let fetched_items = self.get_items_batch(&item_ids)?;
+
+        let mut results_map: HashMap<String, (SearchResult, f32)> = HashMap::new();
+        for item in fetched_items {
+            let sim = item_scores.get(&item.id).copied().unwrap_or(0.0);
+            let fts_boost = fts_scores.get(&item.id).map_or(0.0, |&bm25| {
+                self.fts_boost_max * (bm25 / max_item_bm25).powf(self.fts_gamma)
+            });
+            let boosted = boost_similarity(
+                sim + fts_boost,
+                item.project_id.as_deref(),
+                self.project_id.as_deref(),
+            );
+            let sr = SearchResult::from_item(&item, boosted);
+            results_map.insert(item.id, (sr, boosted));
+        }
+
+        // 4. Chunk search (exact cosine + FTS5 union on chunks)
+        let mut chunk_candidates: HashMap<String, (String, f32)> = HashMap::new(); // chunk_id -> (item_id, cosine)
+        let mut chunk_vec_lookup: HashMap<String, (String, usize)> = HashMap::new();
+
+        if let Some(cache) = &self.cache
+            && cache.dim == query_embedding.len()
+            && !cache.chunk_ids.is_empty()
+        {
+            let dim = cache.dim;
+            let chunk_vec_limit = (limit * 6).max(30);
+            let mut scored: Vec<(usize, f32)> = Vec::new();
+            for (idx, vec_slice) in cache.chunk_vectors.chunks_exact(dim).enumerate() {
+                let sim = dot_product(query_embedding, vec_slice);
+                if sim >= DEFAULT_MIN_COSINE {
+                    scored.push((idx, sim));
                 }
             }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(chunk_vec_limit);
+            for (idx, sim) in scored {
+                chunk_candidates.insert(
+                    cache.chunk_ids[idx].clone(),
+                    (cache.chunk_item_ids[idx].clone(), sim),
+                );
+            }
+            for (idx, cid) in cache.chunk_ids.iter().enumerate() {
+                chunk_vec_lookup.insert(cid.clone(), (cache.chunk_item_ids[idx].clone(), idx));
+            }
+        }
 
-            // Batch-fetch parent items for all chunk matches in a single query
-            let chunk_item_ids: Vec<&str> = chunk_matches.keys().map(|id| id.as_str()).collect();
-            let parent_items = self.get_items_batch(&chunk_item_ids).await?;
-            let parent_map: std::collections::HashMap<&str, &Item> = parent_items
-                .iter()
-                .map(|item| (item.id.as_str(), item))
+        let chunk_fts = self.fts_rank_chunks(query, (limit * 3).max(15));
+        let max_chunk_bm25 = chunk_fts
+            .values()
+            .copied()
+            .reduce(f32::max)
+            .unwrap_or(1.0)
+            .max(f32::EPSILON);
+
+        if let Some(cache) = &self.cache
+            && cache.dim == query_embedding.len()
+        {
+            let dim = cache.dim;
+            for cid in chunk_fts.keys() {
+                chunk_candidates.entry(cid.clone()).or_insert_with(|| {
+                    if let Some((item_id, idx)) = chunk_vec_lookup.get(cid) {
+                        let start = idx * dim;
+                        let sim =
+                            dot_product(query_embedding, &cache.chunk_vectors[start..start + dim])
+                                .max(0.0);
+                        (item_id.clone(), sim)
+                    } else {
+                        (String::new(), 0.0)
+                    }
+                });
+            }
+        }
+
+        // Keep best chunk per parent item_id
+        let mut best_chunk_per_item: HashMap<String, (String, f32)> = HashMap::new(); // item_id -> (chunk_id, score)
+        for (cid, (item_id, sim)) in chunk_candidates {
+            if item_id.is_empty() {
+                continue;
+            }
+            let fts_boost = chunk_fts.get(&cid).map_or(0.0, |&bm25| {
+                self.fts_boost_max * (bm25 / max_chunk_bm25).powf(self.fts_gamma)
+            });
+            let score = sim + fts_boost;
+            best_chunk_per_item
+                .entry(item_id)
+                .and_modify(|(best_cid, best_score)| {
+                    if score > *best_score {
+                        *best_cid = cid.clone();
+                        *best_score = score;
+                    }
+                })
+                .or_insert((cid, score));
+        }
+
+        if !best_chunk_per_item.is_empty() {
+            let parent_ids: Vec<&str> = best_chunk_per_item.keys().map(String::as_str).collect();
+            let parent_items = self.get_items_batch(&parent_ids)?;
+            let parent_map: HashMap<&str, &Item> =
+                parent_items.iter().map(|i| (i.id.as_str(), i)).collect();
+
+            let win_chunk_ids: Vec<&str> = best_chunk_per_item
+                .values()
+                .map(|(cid, _)| cid.as_str())
                 .collect();
+            let chunk_contents = self.get_chunk_contents_batch(&win_chunk_ids)?;
 
-            for (item_id, (excerpt, chunk_similarity)) in chunk_matches {
-                if let Some(item) = parent_map.get(item_id.as_str()) {
-                    // Apply project boosting
-                    let boosted_similarity = boost_similarity(
-                        chunk_similarity,
+            for (item_id, (cid, raw_score)) in best_chunk_per_item {
+                if let (Some(item), Some(excerpt)) =
+                    (parent_map.get(item_id.as_str()), chunk_contents.get(&cid))
+                {
+                    let boosted = boost_similarity(
+                        raw_score,
                         item.project_id.as_deref(),
                         self.project_id.as_deref(),
                     );
-
-                    let result =
-                        SearchResult::from_item_with_excerpt(item, boosted_similarity, excerpt);
-
-                    // Update if this chunk-based result is better
+                    let sr = SearchResult::from_item_with_excerpt(item, boosted, excerpt.clone());
                     results_map
                         .entry(item_id)
                         .and_modify(|(existing, existing_sim)| {
-                            if boosted_similarity > *existing_sim {
-                                *existing = result.clone();
-                                *existing_sim = boosted_similarity;
+                            if boosted > *existing_sim {
+                                *existing = sr.clone();
+                                *existing_sim = boosted;
                             }
                         })
-                        .or_insert((result, boosted_similarity));
+                        .or_insert((sr, boosted));
                 }
             }
         }
 
-        // Sort by boosted similarity (which already includes FTS boost + project boost)
-        // and truncate to the requested limit.
         let mut search_results: Vec<SearchResult> =
             results_map.into_values().map(|(sr, _)| sr).collect();
-        search_results.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        search_results.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
         search_results.truncate(limit);
 
         Ok(search_results)
     }
 
-    /// Find items similar to a pre-computed embedding vector (avoids re-embedding).
+    /// Find items similar to a pre-computed L2-normalized embedding vector.
     ///
-    /// If `exclude_id` is provided, results matching that ID are filtered out.
-    pub async fn find_similar_items_by_vector(
-        &self,
+    /// Excludes `exclude_id` before applying `limit`.
+    pub fn find_similar_items_by_vector(
+        &mut self,
         embedding: &[f32],
         exclude_id: Option<&str>,
         min_similarity: f32,
         limit: usize,
     ) -> Result<Vec<ConflictInfo>> {
-        let table = match &self.items_table {
-            Some(t) => t,
-            None => return Ok(Vec::new()),
-        };
-
-        let row_count = table.count_rows(None).await.unwrap_or(0);
-        let base_query = table
-            .vector_search(embedding.to_vec())
-            .map_err(|e| SandError::Database(format!("Failed to build search: {}", e)))?;
-        let results = if row_count < VECTOR_INDEX_THRESHOLD {
-            base_query.bypass_vector_index().limit(limit)
-        } else {
-            base_query.refine_factor(10).limit(limit)
+        if limit == 0 || embedding.is_empty() {
+            return Ok(Vec::new());
         }
-        .execute()
-        .await
-        .map_err(|e| SandError::Database(format!("Search failed: {}", e)))?
-        .try_collect::<Vec<_>>()
-        .await
-        .map_err(|e| SandError::Database(format!("Failed to collect results: {}", e)))?;
 
-        let mut conflicts = Vec::new();
+        self.refresh_cache(embedding.len())?;
 
-        for batch in results {
-            let items = batch_to_items(&batch)?;
-            let distances = batch
-                .column_by_name("_distance")
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>());
-
-            for (i, item) in items.into_iter().enumerate() {
-                if exclude_id.is_some_and(|eid| eid == item.id) {
+        let mut scored: Vec<(String, f32)> = Vec::new();
+        if let Some(cache) = &self.cache
+            && cache.dim == embedding.len()
+        {
+            let dim = cache.dim;
+            for (idx, vec_slice) in cache.item_vectors.chunks_exact(dim).enumerate() {
+                let id = &cache.item_ids[idx];
+                if exclude_id.is_some_and(|eid| eid == id) {
                     continue;
                 }
-
-                let distance = distances.map(|d| d.value(i)).unwrap_or(0.0);
-                let similarity = 1.0 / (1.0 + distance);
-
-                if similarity >= min_similarity {
-                    conflicts.push(ConflictInfo {
-                        id: item.id,
-                        content: item.content,
-                        similarity,
-                    });
+                let sim = dot_product(embedding, vec_slice);
+                if sim >= min_similarity {
+                    scored.push((id.clone(), sim));
                 }
             }
         }
 
-        // Sort by similarity descending
-        conflicts.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.truncate(limit);
+
+        let ids: Vec<&str> = scored.iter().map(|(id, _)| id.as_str()).collect();
+        let items = self.get_items_batch(&ids)?;
+        let content_map: HashMap<&str, &str> = items
+            .iter()
+            .map(|i| (i.id.as_str(), i.content.as_str()))
+            .collect();
+
+        let conflicts = scored
+            .into_iter()
+            .filter_map(|(id, similarity)| {
+                content_map.get(id.as_str()).map(|&content| ConflictInfo {
+                    id,
+                    content: content.to_string(),
+                    similarity,
+                })
+            })
+            .collect();
 
         Ok(conflicts)
     }
 
-    /// List items with optional filters
-    pub async fn list_items(
-        &mut self,
-        limit: Option<usize>,
-        scope: crate::ListScope,
-    ) -> Result<Vec<Item>> {
-        let table = match &self.items_table {
-            Some(t) => t,
-            None => return Ok(Vec::new()),
-        };
+    /// List items filtered by scope, newest first (`created_at DESC`).
+    pub fn list_items(&self, limit: Option<usize>, scope: crate::ListScope) -> Result<Vec<Item>> {
+        let lim = limit.map(|l| l as i64).unwrap_or(-1);
 
-        let mut filter_parts = Vec::new();
-
-        // Apply scope filter
+        let mut items = Vec::new();
         match scope {
             crate::ListScope::Project => {
-                if let Some(ref pid) = self.project_id {
-                    if !is_valid_id(pid) {
-                        return Err(SandError::Database(
-                            "Invalid project_id for list filter".to_string(),
-                        ));
-                    }
-                    filter_parts.push(format!("project_id = '{}'", sanitize_sql_string(pid)));
-                } else {
-                    // No project context: return empty rather than silently listing all items
+                let Some(ref pid) = self.project_id else {
                     return Ok(Vec::new());
+                };
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, content, project_id, is_chunked, created_at
+                         FROM items
+                         WHERE project_id = ?1
+                         ORDER BY created_at DESC, rowid DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| SandError::Database(format!("List query failed: {}", e)))?;
+                let rows = stmt
+                    .query_map(params![pid, lim], row_to_item_without_embedding)
+                    .map_err(|e| SandError::Database(format!("List query failed: {}", e)))?;
+                for row in rows {
+                    items.push(
+                        row.map_err(|e| {
+                            SandError::Database(format!("Failed to read item: {}", e))
+                        })?,
+                    );
                 }
             }
             crate::ListScope::Global => {
-                filter_parts.push("project_id IS NULL".to_string());
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, content, project_id, is_chunked, created_at
+                         FROM items
+                         WHERE project_id IS NULL
+                         ORDER BY created_at DESC, rowid DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| SandError::Database(format!("List query failed: {}", e)))?;
+                let rows = stmt
+                    .query_map(params![lim], row_to_item_without_embedding)
+                    .map_err(|e| SandError::Database(format!("List query failed: {}", e)))?;
+                for row in rows {
+                    items.push(
+                        row.map_err(|e| {
+                            SandError::Database(format!("Failed to read item: {}", e))
+                        })?,
+                    );
+                }
             }
             crate::ListScope::All => {
-                // No additional filter
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, content, project_id, is_chunked, created_at
+                         FROM items
+                         ORDER BY created_at DESC, rowid DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(|e| SandError::Database(format!("List query failed: {}", e)))?;
+                let rows = stmt
+                    .query_map(params![lim], row_to_item_without_embedding)
+                    .map_err(|e| SandError::Database(format!("List query failed: {}", e)))?;
+                for row in rows {
+                    items.push(
+                        row.map_err(|e| {
+                            SandError::Database(format!("Failed to read item: {}", e))
+                        })?,
+                    );
+                }
             }
-        }
-
-        let mut query = table.query();
-
-        if !filter_parts.is_empty() {
-            let filter_str = filter_parts.join(" AND ");
-            query = query.only_if(filter_str);
-        }
-
-        if let Some(l) = limit {
-            query = query.limit(l);
-        }
-
-        let results = query
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Query failed: {}", e)))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to collect: {}", e)))?;
-
-        let mut items = Vec::new();
-        for batch in results {
-            items.extend(batch_to_items(&batch)?);
         }
 
         Ok(items)
     }
 
-    /// Get an item by ID
-    pub async fn get_item(&self, id: &str) -> Result<Option<Item>> {
+    /// Fetch a single item by ID (including its embedding).
+    pub fn get_item(&self, id: &str) -> Result<Option<Item>> {
         if !is_valid_id(id) {
             return Ok(None);
         }
-        let table = match &self.items_table {
-            Some(t) => t,
-            None => return Ok(None),
-        };
-
-        let results = table
-            .query()
-            .only_if(format!("id = '{}'", sanitize_sql_string(id)))
-            .limit(1)
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Query failed: {}", e)))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to collect: {}", e)))?;
-
-        for batch in results {
-            let items = batch_to_items(&batch)?;
-            if let Some(item) = items.into_iter().next() {
-                return Ok(Some(item));
-            }
-        }
-
-        Ok(None)
+        self.conn
+            .query_row(
+                "SELECT id, content, project_id, is_chunked, created_at, embedding
+                 FROM items WHERE id = ?1",
+                [id],
+                row_to_item_with_embedding,
+            )
+            .optional()
+            .map_err(|e| SandError::Database(format!("Failed to get item: {}", e)))
     }
 
-    /// Get multiple items by ID in a single query
-    pub async fn get_items_batch(&self, ids: &[&str]) -> Result<Vec<Item>> {
-        let table = match &self.items_table {
-            Some(t) => t,
-            None => return Ok(Vec::new()),
-        };
-
+    /// Fetch multiple items by ID in a single parameterized query (without embeddings).
+    pub fn get_items_batch(&self, ids: &[&str]) -> Result<Vec<Item>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        let quoted: Vec<String> = ids
-            .iter()
-            .filter(|id| is_valid_id(id))
-            .map(|id| format!("'{}'", sanitize_sql_string(id)))
-            .collect();
-        if quoted.is_empty() {
-            return Ok(Vec::new());
-        }
-        let filter = format!("id IN ({})", quoted.join(", "));
-
-        let results = table
-            .query()
-            .only_if(filter)
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Batch query failed: {}", e)))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to collect batch: {}", e)))?;
-
-        let mut items = Vec::new();
-        for batch in results {
-            items.extend(batch_to_items(&batch)?);
+        let mut items = Vec::with_capacity(ids.len());
+        // Chunk at 500 IDs to stay well below SQLite's bind parameter limit.
+        for chunk in ids.chunks(500) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT id, content, project_id, is_chunked, created_at
+                 FROM items WHERE id IN ({})",
+                placeholders.join(",")
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| SandError::Database(format!("Batch query failed: {}", e)))?;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = chunk
+                .iter()
+                .map(|id| id as &dyn rusqlite::types::ToSql)
+                .collect();
+            let rows = stmt
+                .query_map(params_ref.as_slice(), row_to_item_without_embedding)
+                .map_err(|e| SandError::Database(format!("Batch query failed: {}", e)))?;
+            for row in rows {
+                items.push(
+                    row.map_err(|e| SandError::Database(format!("Failed to read item: {}", e)))?,
+                );
+            }
         }
 
         Ok(items)
     }
 
-    /// Delete an item and its chunks.
-    /// Returns `true` if the item existed, `false` if it was not found.
-    pub async fn delete_item(&self, id: &str) -> Result<bool> {
+    fn get_chunk_contents_batch(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut map = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT id, content FROM chunks WHERE id IN ({})",
+                placeholders.join(",")
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| SandError::Database(format!("Chunk batch query failed: {}", e)))?;
+            let params_ref: Vec<&dyn rusqlite::types::ToSql> = chunk
+                .iter()
+                .map(|id| id as &dyn rusqlite::types::ToSql)
+                .collect();
+            let rows = stmt
+                .query_map(params_ref.as_slice(), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| SandError::Database(format!("Chunk batch query failed: {}", e)))?;
+            for row in rows {
+                let (id, content) =
+                    row.map_err(|e| SandError::Database(format!("Failed to read chunk: {}", e)))?;
+                map.insert(id, content);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Delete an item by ID. Chunks are deleted automatically via `ON DELETE CASCADE`,
+    /// and FTS5 indexes are updated via SQLite triggers.
+    /// Returns `true` if the item existed.
+    pub fn delete_item(&mut self, id: &str) -> Result<bool> {
         if !is_valid_id(id) {
             return Ok(false);
         }
-        // Check if item exists first
-        let table = match &self.items_table {
-            Some(t) => t,
-            None => return Ok(false),
-        };
-
-        let exists = self.get_item(id).await?.is_some();
-        if !exists {
-            return Ok(false);
-        }
-
-        // Delete item first — if this fails, chunks remain valid.
-        // Reversing the order avoids leaving an is_chunked=true item with
-        // no chunks, which would produce incorrect search results.
-        table
-            .delete(&format!("id = '{}'", sanitize_sql_string(id)))
-            .await
+        let deleted = self
+            .conn
+            .execute("DELETE FROM items WHERE id = ?1", [id])
             .map_err(|e| SandError::Database(format!("Delete failed: {}", e)))?;
-
-        // Delete orphaned chunks (best-effort — orphaned chunks are benign
-        // since they are only found via item_id join on the now-deleted item).
-        if let Some(chunks_table) = &self.chunks_table
-            && let Err(e) = chunks_table
-                .delete(&format!("item_id = '{}'", sanitize_sql_string(id)))
-                .await
-        {
-            tracing::warn!("Failed to delete chunks for item {}: {}", id, e);
+        if deleted > 0 {
+            self.cache_dirty = true;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-
-        Ok(true)
     }
 
-    /// Get database statistics
-    pub async fn stats(&self) -> Result<DatabaseStats> {
-        let mut stats = DatabaseStats::default();
-
-        if let Some(table) = &self.items_table {
-            stats.item_count = table
-                .count_rows(None)
-                .await
-                .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
-        }
-
-        if let Some(table) = &self.chunks_table {
-            stats.chunk_count = table
-                .count_rows(None)
-                .await
-                .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
-        }
-
-        Ok(stats)
-    }
-
-    /// Optimize on-disk storage: compact fragments, prune old versions, and rebuild indices.
-    ///
-    /// LanceDB is append-only: every store, delete, and update creates new data files.
-    /// This method reclaims space by merging small fragments, materializing deletions,
-    /// and removing old dataset versions.
-    pub async fn optimize_tables(&self, config: &CompactConfig) -> Result<CompactStats> {
-        let mut stats = CompactStats::default();
-
-        if let Some(table) = &self.items_table {
-            (stats.items_compacted, stats.items_pruned) =
-                optimize_table("items", table, config).await;
-        }
-        if let Some(table) = &self.chunks_table {
-            (stats.chunks_compacted, stats.chunks_pruned) =
-                optimize_table("chunks", table, config).await;
-        }
-
-        Ok(stats)
-    }
-}
-
-/// Compact, prune and re-index one table; returns whether it was compacted and pruned.
-///
-/// A failing phase is logged and the next one still runs. When the FTS index cannot be
-/// rebuilt, nothing runs.
-async fn optimize_table(label: &str, table: &Table, config: &CompactConfig) -> (bool, bool) {
-    let mut compacted = false;
-    let mut pruned = false;
-
-    // Phase 0: rebuild the FTS index and leave it out of phase 3. lance 4 panics when
-    // compaction remaps an FTS index that lance 0.23 (sediment 0.5.1, sand 0.6.0) built.
-    let indices = match table.list_indices().await {
-        Ok(indices) => indices,
-        Err(e) => {
-            tracing::warn!(
-                "{} index listing failed, skipping optimization: {}",
-                label,
-                e
-            );
-            return (compacted, pruned);
-        }
-    };
-    let mut other_indices = Vec::new();
-    for index in indices {
-        if index.index_type != lancedb::index::IndexType::FTS {
-            other_indices.push(index.name);
-            continue;
-        }
-        if let Err(e) = table
-            .create_index(&index.columns, fts_index())
-            .replace(true)
-            .execute()
-            .await
-        {
-            tracing::warn!(
-                "{} FTS index rebuild failed, skipping optimization: {}",
-                label,
-                e
-            );
-            return (compacted, pruned);
-        }
-        info!("{} FTS index rebuilt", label);
-    }
-
-    // Phase 1: Compact — merge small files, materialize deletions
-    let compact_opts = lancedb::table::CompactionOptions {
-        target_rows_per_fragment: 1024,
-        materialize_deletions: true,
-        materialize_deletions_threshold: 0.0,
-        num_threads: config.num_threads,
-        ..Default::default()
-    };
-    match table
-        .optimize(lancedb::table::OptimizeAction::Compact {
-            options: compact_opts,
-            remap_options: None,
+    /// Get database statistics (item count and chunk count).
+    pub fn stats(&self) -> Result<DatabaseStats> {
+        let item_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
+        let chunk_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+            .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
+        Ok(DatabaseStats {
+            item_count: item_count.max(0) as usize,
+            chunk_count: chunk_count.max(0) as usize,
         })
-        .await
-    {
-        Ok(s) => {
-            if let Some(ref c) = s.compaction {
-                info!(
-                    "{} compaction: {} fragments removed, {} new, {} files removed",
-                    label, c.fragments_removed, c.fragments_added, c.files_removed,
-                );
-            }
-            compacted = s.compaction.is_some();
-        }
-        Err(e) => {
-            tracing::warn!("{} compaction failed: {}", label, e);
-        }
     }
 
-    // Phase 2: Prune — remove old dataset versions
-    if !config.skip_prune {
-        let older_than = config.prune_older_than;
-        match table
-            .optimize(lancedb::table::OptimizeAction::Prune {
-                older_than,
-                delete_unverified: Some(config.delete_unverified),
-                error_if_tagged_old_versions: None,
-            })
-            .await
-        {
-            Ok(s) => {
-                if let Some(ref p) = s.prune {
-                    info!(
-                        "{} prune: {} bytes removed, {} old versions removed",
-                        label, p.bytes_removed, p.old_versions,
-                    );
-                }
-                pruned = s.prune.is_some();
-            }
-            Err(e) => {
-                tracing::warn!("{} prune failed: {}", label, e);
-            }
-        }
-    }
-
-    // Phase 3: Index — add new rows to the indices other than FTS
-    let mut options = lancedb::table::OptimizeOptions::default();
-    options.index_names = Some(other_indices);
-    match table
-        .optimize(lancedb::table::OptimizeAction::Index(options))
-        .await
-    {
-        Ok(_) => {
-            info!("{} index optimization complete", label);
-        }
-        Err(e) => {
-            tracing::warn!("{} index optimization failed: {}", label, e);
-        }
-    }
-
-    (compacted, pruned)
-}
-
-/// Configuration for table optimization.
-#[derive(Debug, Clone, Default)]
-pub struct CompactConfig {
-    /// Minimum age of versions to prune. None uses Duration::ZERO (prune all).
-    pub prune_older_than: Option<chrono::Duration>,
-    /// Whether to delete unverified files (files created less than 7 days ago).
-    pub delete_unverified: bool,
-    /// Number of threads for compaction. None uses all available CPUs.
-    pub num_threads: Option<usize>,
-    /// Skip the prune phase entirely.
-    pub skip_prune: bool,
-}
-
-/// Results from table optimization.
-#[derive(Debug, Default)]
-pub struct CompactStats {
-    pub items_compacted: bool,
-    pub chunks_compacted: bool,
-    pub items_pruned: bool,
-    pub chunks_pruned: bool,
-}
-
-/// Measure the total size (in bytes) of all files in a directory tree.
-pub fn dir_size(path: &std::path::Path) -> u64 {
-    walkdir(path)
-}
-
-fn walkdir(path: &std::path::Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let ft = entry.file_type();
-            if let Ok(ft) = ft {
-                if ft.is_file() {
-                    total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                } else if ft.is_dir() {
-                    total += walkdir(&entry.path());
-                }
-            }
-        }
-    }
-    total
-}
-
-// ==================== Project ID Migration ====================
-
-/// Migrate all LanceDB items from one project ID to another.
-///
-/// Used when a project's ID changes (e.g., UUID→git root commit hash).
-/// Updates the `project_id` column of the items table in place; chunks have no project id.
-pub async fn migrate_project_id(
-    db_path: &std::path::Path,
-    old_id: &str,
-    new_id: &str,
-) -> Result<u64> {
-    if !is_valid_id(old_id) || !is_valid_id(new_id) {
-        return Err(SandError::Database(
-            "Invalid project ID for migration".to_string(),
-        ));
-    }
-
-    let db =
-        connect(db_path.to_str().ok_or_else(|| {
-            SandError::Database("Database path contains invalid UTF-8".to_string())
-        })?)
-        .execute()
-        .await
-        .map_err(|e| SandError::Database(format!("Failed to connect for migration: {}", e)))?;
-
-    let table_names = db
-        .table_names()
-        .execute()
-        .await
-        .map_err(|e| SandError::Database(format!("Failed to list tables: {}", e)))?;
-
-    let mut total_updated = 0u64;
-
-    if table_names.contains(&"items".to_string()) {
-        let table = db
-            .open_table("items")
-            .execute()
-            .await
-            .map_err(|e| SandError::Database(format!("Failed to open items table: {}", e)))?;
-
-        let updated = table
-            .update()
-            .only_if(format!("project_id = '{}'", sanitize_sql_string(old_id)))
-            .column("project_id", format!("'{}'", sanitize_sql_string(new_id)))
-            .execute()
-            .await
+    /// Migrate all items from `old_id` to `new_id`.
+    pub fn migrate_project_id(&self, old_id: &str, new_id: &str) -> Result<usize> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE items SET project_id = ?1 WHERE project_id = ?2",
+                params![new_id, old_id],
+            )
             .map_err(|e| SandError::Database(format!("Failed to migrate items: {}", e)))?;
-
-        let updated = updated.rows_updated;
-        total_updated += updated;
-        info!(
-            "Migrated {} items from project {} to {}",
-            updated, old_id, new_id
-        );
+        if updated > 0 {
+            info!(
+                "Migrated {} items from project {} to {}",
+                updated, old_id, new_id
+            );
+        }
+        Ok(updated)
     }
 
-    Ok(total_updated)
+    // ==================== Internal Helpers ====================
+
+    /// Refresh the flat in-memory vector cache if SQLite's `PRAGMA data_version`
+    /// changed (external writer) or a local write occurred.
+    fn refresh_cache(&mut self, expected_dim: usize) -> Result<()> {
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| SandError::Database(format!("PRAGMA data_version failed: {}", e)))?;
+
+        let needs_reload = self.cache_dirty
+            || match &self.cache {
+                Some(c) => c.data_version != data_version || c.dim != expected_dim,
+                None => true,
+            };
+        if !needs_reload {
+            return Ok(());
+        }
+
+        let expected_bytes = expected_dim * std::mem::size_of::<f32>();
+
+        let mut item_ids = Vec::new();
+        let mut item_vectors = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, embedding FROM items")
+                .map_err(|e| SandError::Database(format!("Failed to load item vectors: {}", e)))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| SandError::Database(format!("Failed to scan item vectors: {}", e)))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| SandError::Database(format!("Failed to read vector row: {}", e)))?
+            {
+                let blob = row
+                    .get_ref(1)
+                    .map_err(|e| SandError::Database(format!("Invalid vector column: {}", e)))?
+                    .as_blob()
+                    .map_err(|e| SandError::Database(format!("Vector is not BLOB: {}", e)))?;
+                if blob.len() != expected_bytes {
+                    continue;
+                }
+                let id: String = row
+                    .get(0)
+                    .map_err(|e| SandError::Database(format!("Invalid id column: {}", e)))?;
+                item_ids.push(id);
+                extend_f32_from_le_bytes(&mut item_vectors, blob);
+            }
+        }
+
+        let mut chunk_ids = Vec::new();
+        let mut chunk_item_ids = Vec::new();
+        let mut chunk_vectors = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, item_id, embedding FROM chunks")
+                .map_err(|e| SandError::Database(format!("Failed to load chunk vectors: {}", e)))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| SandError::Database(format!("Failed to scan chunk vectors: {}", e)))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| SandError::Database(format!("Failed to read chunk vector: {}", e)))?
+            {
+                let blob = row
+                    .get_ref(2)
+                    .map_err(|e| SandError::Database(format!("Invalid vector column: {}", e)))?
+                    .as_blob()
+                    .map_err(|e| SandError::Database(format!("Vector is not BLOB: {}", e)))?;
+                if blob.len() != expected_bytes {
+                    continue;
+                }
+                let cid: String = row
+                    .get(0)
+                    .map_err(|e| SandError::Database(format!("Invalid chunk id: {}", e)))?;
+                let iid: String = row
+                    .get(1)
+                    .map_err(|e| SandError::Database(format!("Invalid item id: {}", e)))?;
+                chunk_ids.push(cid);
+                chunk_item_ids.push(iid);
+                extend_f32_from_le_bytes(&mut chunk_vectors, blob);
+            }
+        }
+
+        self.cache = Some(VectorCache {
+            data_version,
+            dim: expected_dim,
+            item_ids,
+            item_vectors,
+            chunk_ids,
+            chunk_item_ids,
+            chunk_vectors,
+        });
+        self.cache_dirty = false;
+        Ok(())
+    }
+
+    fn fts_rank_items(&self, query: &str, limit: usize) -> HashMap<String, f32> {
+        let Some(fts_query) = build_fts5_query(query) else {
+            return HashMap::new();
+        };
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT i.id, -bm25(items_fts) AS score
+             FROM items_fts
+             JOIN items i ON i.rowid = items_fts.rowid
+             WHERE items_fts MATCH ?1
+             ORDER BY bm25(items_fts)
+             LIMIT ?2",
+        ) else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)? as f32))
+        }) else {
+            return HashMap::new();
+        };
+        let mut scores = HashMap::new();
+        for (id, score) in rows.flatten() {
+            if score > 0.0 && score.is_finite() {
+                scores.insert(id, score);
+            }
+        }
+        scores
+    }
+
+    fn fts_rank_chunks(&self, query: &str, limit: usize) -> HashMap<String, f32> {
+        let Some(fts_query) = build_fts5_query(query) else {
+            return HashMap::new();
+        };
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT c.id, -bm25(chunks_fts) AS score
+             FROM chunks_fts
+             JOIN chunks c ON c.rowid = chunks_fts.rowid
+             WHERE chunks_fts MATCH ?1
+             ORDER BY bm25(chunks_fts)
+             LIMIT ?2",
+        ) else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)? as f32))
+        }) else {
+            return HashMap::new();
+        };
+        let mut scores = HashMap::new();
+        for (id, score) in rows.flatten() {
+            if score > 0.0 && score.is_finite() {
+                scores.insert(id, score);
+            }
+        }
+        scores
+    }
+}
+
+fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS items (
+            id TEXT PRIMARY KEY,
+            content TEXT NOT NULL,
+            project_id TEXT,
+            is_chunked INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            embedding BLOB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_items_project_created ON items(project_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_items_created ON items(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS chunks (
+            id TEXT PRIMARY KEY,
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            context TEXT,
+            embedding BLOB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_item ON chunks(item_id);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+            content,
+            content='items',
+            content_rowid='rowid',
+            tokenize='porter unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+            INSERT INTO items_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+            INSERT INTO items_fts(items_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF content ON items BEGIN
+            INSERT INTO items_fts(items_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+            INSERT INTO items_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+            content,
+            content='chunks',
+            content_rowid='rowid',
+            tokenize='porter unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+            INSERT INTO chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF content ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+            INSERT INTO chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;",
+    )
+    .map_err(|e| SandError::Database(format!("Failed to initialize SQLite schema: {}", e)))?;
+
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?1)",
+        [SCHEMA_VERSION],
+    )
+    .map_err(|e| SandError::Database(format!("Failed to set schema version: {}", e)))?;
+
+    Ok(())
+}
+
+fn row_to_item_without_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+    let ts: i64 = row.get(4)?;
+    Ok(Item {
+        id: row.get(0)?,
+        content: row.get(1)?,
+        embedding: Vec::new(),
+        project_id: row.get(2)?,
+        is_chunked: row.get::<_, i32>(3)? != 0,
+        created_at: Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now),
+    })
+}
+
+fn row_to_item_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+    let ts: i64 = row.get(4)?;
+    let blob: Vec<u8> = row.get(5)?;
+    let mut embedding = Vec::with_capacity(blob.len() / 4);
+    extend_f32_from_le_bytes(&mut embedding, &blob);
+    Ok(Item {
+        id: row.get(0)?,
+        content: row.get(1)?,
+        embedding,
+        project_id: row.get(2)?,
+        is_chunked: row.get::<_, i32>(3)? != 0,
+        created_at: Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now),
+    })
+}
+
+/// Convert a slice of `f32` values into packed little-endian bytes.
+pub(crate) fn embedding_to_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(std::mem::size_of_val(v));
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn extend_f32_from_le_bytes(out: &mut Vec<f32>, bytes: &[u8]) {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    out.reserve(chunks.len());
+    for &chunk in chunks {
+        out.push(f32::from_le_bytes(chunk));
+    }
+}
+
+/// Exact dot product (cosine similarity for L2-normalized vectors), 4-way unrolled
+/// for LLVM auto-vectorization.
+#[inline]
+pub(crate) fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut i = 0;
+    while i + 4 <= n {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+/// Convert an arbitrary user query string into a safe FTS5 `OR` query.
+///
+/// Extracts alphanumeric/underscore tokens (keeping identifiers like `foo_bar`),
+/// quotes each token so FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`) and punctuation
+/// never cause syntax errors, and caps at 32 unique tokens.
+fn build_fts5_query(query: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for ch in query.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if !terms.contains(&current) {
+                terms.push(std::mem::take(&mut current));
+                if terms.len() >= 32 {
+                    break;
+                }
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if !current.is_empty() && terms.len() < 32 && !terms.contains(&current) {
+        terms.push(current);
+    }
+
+    if terms.is_empty() {
+        return None;
+    }
+
+    let quoted: Vec<String> = terms.into_iter().map(|t| format!("\"{t}\"")).collect();
+    Some(quoted.join(" OR "))
 }
 
 // ==================== Decay Scoring ====================
@@ -1529,31 +1181,29 @@ pub async fn migrate_project_id(
 /// Compute a decay-adjusted score for a search result.
 ///
 /// Formula: `similarity * freshness`
-/// - freshness = 1.0 / (1.0 + age_days / 30.0)  (hyperbolic decay, 0.5 at 30 days)
+/// - `freshness = 1.0 / (1.0 + age_days / 30.0)` (hyperbolic decay, 0.5 at 30 days)
 ///
-/// `now` and `created_at` are unix timestamps; age counts from creation, so a recall cannot make an old version look new.
+/// `now` and `created_at` are Unix timestamps; age counts from creation so recalling
+/// an older version cannot make it appear new.
 pub fn score_with_decay(similarity: f32, now: i64, created_at: i64) -> f32 {
-    // Guard against NaN/Inf from corrupted data
     if !similarity.is_finite() {
         return 0.0;
     }
 
     let age_secs = (now - created_at).max(0) as f64;
     let age_days = age_secs / 86400.0;
-
     let freshness = 1.0 / (1.0 + age_days / 30.0);
 
     let result = similarity * freshness as f32;
     if result.is_finite() { result } else { 0.0 }
 }
 
-// ==================== Helper Functions ====================
+// ==================== Content Type Detection ====================
 
-/// Detect content type for smart chunking
+/// Detect content type for smart chunking.
 fn detect_content_type(content: &str) -> ContentType {
     let trimmed = content.trim();
 
-    // Check for JSON
     if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']')))
         && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
@@ -1561,17 +1211,12 @@ fn detect_content_type(content: &str) -> ContentType {
         return ContentType::Json;
     }
 
-    // Check for YAML (common patterns)
-    // Require either a "---" document separator or multiple lines matching "key: value"
-    // where "key" is a simple identifier (no spaces before colon, no URLs).
     if trimmed.contains(":\n") || trimmed.contains(": ") || trimmed.starts_with("---") {
         let lines: Vec<&str> = trimmed.lines().take(10).collect();
         let yaml_key_count = lines
             .iter()
             .filter(|line| {
                 let l = line.trim();
-                // A YAML key line: starts with a word-like key followed by ': '
-                // Excludes URLs (://), empty lines, comments, prose (key must be identifier-like)
                 !l.is_empty()
                     && !l.starts_with('#')
                     && !l.contains("://")
@@ -1584,19 +1229,15 @@ fn detect_content_type(content: &str) -> ContentType {
                     })
             })
             .count();
-        // Require at least 2 YAML-like key lines or starts with ---
         if yaml_key_count >= 2 || (trimmed.starts_with("---") && yaml_key_count >= 1) {
             return ContentType::Yaml;
         }
     }
 
-    // Check for Markdown (has headers)
     if trimmed.contains("\n# ") || trimmed.starts_with("# ") || trimmed.contains("\n## ") {
         return ContentType::Markdown;
     }
 
-    // Check for code (common patterns at start of lines to avoid false positives
-    // from English prose like "let me explain" or "import regulations")
     let code_patterns = [
         "fn ",
         "pub fn ",
@@ -1623,233 +1264,19 @@ fn detect_content_type(content: &str) -> ContentType {
     ContentType::Text
 }
 
-// ==================== Arrow Conversion Helpers ====================
-
-fn item_to_batch(item: &Item) -> Result<RecordBatch> {
-    let schema = Arc::new(item_schema(item.embedding.len()));
-
-    let id = StringArray::from(vec![item.id.as_str()]);
-    let content = StringArray::from(vec![item.content.as_str()]);
-    let project_id = StringArray::from(vec![item.project_id.as_deref()]);
-    let is_chunked = BooleanArray::from(vec![item.is_chunked]);
-    let created_at = Int64Array::from(vec![item.created_at.timestamp()]);
-
-    let vector = create_embedding_array(&item.embedding)?;
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(id),
-            Arc::new(content),
-            Arc::new(project_id),
-            Arc::new(is_chunked),
-            Arc::new(created_at),
-            Arc::new(vector),
-        ],
-    )
-    .map_err(|e| SandError::Database(format!("Failed to create batch: {}", e)))
-}
-
-/// The FTS index on `content`, created when a table has none and rebuilt by `optimize_table`.
-fn fts_index() -> lancedb::index::Index {
-    // the tokenizer defaults of lancedb 0.17; newer lance stems, drops stop words and folds ascii
-    lancedb::index::Index::FTS(
-        lancedb::index::scalar::FtsIndexBuilder::default()
-            .with_position(true)
-            .stem(false)
-            .remove_stop_words(false)
-            .ascii_folding(false),
-    )
-}
-
-fn batch_to_items(batch: &RecordBatch) -> Result<Vec<Item>> {
-    let mut items = Vec::new();
-
-    let id_col = batch
-        .column_by_name("id")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| SandError::Database("Missing id column".to_string()))?;
-
-    let content_col = batch
-        .column_by_name("content")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| SandError::Database("Missing content column".to_string()))?;
-
-    let project_id_col = batch
-        .column_by_name("project_id")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-
-    let is_chunked_col = batch
-        .column_by_name("is_chunked")
-        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
-
-    let created_at_col = batch
-        .column_by_name("created_at")
-        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-
-    let vector_col = batch
-        .column_by_name("vector")
-        .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>());
-
-    for i in 0..batch.num_rows() {
-        let id = id_col.value(i).to_string();
-        let content = content_col.value(i).to_string();
-
-        let project_id = project_id_col.and_then(|c| {
-            if c.is_null(i) {
-                None
-            } else {
-                Some(c.value(i).to_string())
-            }
-        });
-
-        let is_chunked = is_chunked_col.map(|c| c.value(i)).unwrap_or(false);
-
-        let created_at = created_at_col
-            .map(|c| {
-                Utc.timestamp_opt(c.value(i), 0)
-                    .single()
-                    .unwrap_or_else(Utc::now)
-            })
-            .unwrap_or_else(Utc::now);
-
-        let embedding = vector_col
-            .and_then(|col| {
-                let value = col.value(i);
-                value
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .map(|arr| arr.values().to_vec())
-            })
-            .unwrap_or_default();
-
-        let item = Item {
-            id,
-            content,
-            embedding,
-            project_id,
-            is_chunked,
-            created_at,
-        };
-
-        items.push(item);
-    }
-
-    Ok(items)
-}
-
-fn chunk_to_batch(chunk: &Chunk) -> Result<RecordBatch> {
-    let schema = Arc::new(chunk_schema(chunk.embedding.len()));
-
-    let id = StringArray::from(vec![chunk.id.as_str()]);
-    let item_id = StringArray::from(vec![chunk.item_id.as_str()]);
-    let chunk_index = Int32Array::from(vec![i32::try_from(chunk.chunk_index).unwrap_or(i32::MAX)]);
-    let content = StringArray::from(vec![chunk.content.as_str()]);
-    let context = StringArray::from(vec![chunk.context.as_deref()]);
-
-    let vector = create_embedding_array(&chunk.embedding)?;
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(id),
-            Arc::new(item_id),
-            Arc::new(chunk_index),
-            Arc::new(content),
-            Arc::new(context),
-            Arc::new(vector),
-        ],
-    )
-    .map_err(|e| SandError::Database(format!("Failed to create batch: {}", e)))
-}
-
-fn batch_to_chunks(batch: &RecordBatch) -> Result<Vec<Chunk>> {
-    let mut chunks = Vec::new();
-
-    let id_col = batch
-        .column_by_name("id")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| SandError::Database("Missing id column".to_string()))?;
-
-    let item_id_col = batch
-        .column_by_name("item_id")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| SandError::Database("Missing item_id column".to_string()))?;
-
-    let chunk_index_col = batch
-        .column_by_name("chunk_index")
-        .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-        .ok_or_else(|| SandError::Database("Missing chunk_index column".to_string()))?;
-
-    let content_col = batch
-        .column_by_name("content")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .ok_or_else(|| SandError::Database("Missing content column".to_string()))?;
-
-    let context_col = batch
-        .column_by_name("context")
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-
-    for i in 0..batch.num_rows() {
-        let id = id_col.value(i).to_string();
-        let item_id = item_id_col.value(i).to_string();
-        let chunk_index = chunk_index_col.value(i) as usize;
-        let content = content_col.value(i).to_string();
-        let context = context_col.and_then(|c| {
-            if c.is_null(i) {
-                None
-            } else {
-                Some(c.value(i).to_string())
-            }
-        });
-
-        let chunk = Chunk {
-            id,
-            item_id,
-            chunk_index,
-            content,
-            embedding: Vec::new(),
-            context,
-        };
-
-        chunks.push(chunk);
-    }
-
-    Ok(chunks)
-}
-
-fn create_embedding_array(embedding: &[f32]) -> Result<FixedSizeListArray> {
-    let dim = embedding.len();
-    let values = Float32Array::from(embedding.to_vec());
-    let field = Arc::new(Field::new("item", DataType::Float32, true));
-
-    FixedSizeListArray::try_new(field, dim as i32, Arc::new(values), None)
-        .map_err(|e| SandError::Database(format!("Failed to create vector: {}", e)))
-}
-
-#[cfg(test)]
-impl Database {
-    async fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_project(path, None).await
-    }
-
-    async fn open_with_project(
-        path: impl Into<PathBuf>,
-        project_id: Option<String>,
-    ) -> Result<Self> {
-        let embedder = Arc::new(Embedder::new()?);
-        Self::open_with_embedder(path, project_id, embedder).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn unit_vec(dim: usize, hot_idx: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        v[hot_idx] = 1.0;
+        v
+    }
+
     #[test]
     fn test_score_with_decay() {
         let now = 1700000000i64;
-        // freshness = 1 / (1 + age_days / 30)
         for (days, expected) in [(0, 0.8), (30, 0.4), (90, 0.2)] {
             let score = score_with_decay(0.8, now, now - days * 86400);
             assert!((score - expected).abs() < 0.001, "{days} days: {score}");
@@ -1857,589 +1284,177 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_sql_string() {
-        assert_eq!(sanitize_sql_string("hello"), "hello");
-        assert_eq!(sanitize_sql_string("it's"), "it''s");
-        assert_eq!(sanitize_sql_string(r"a\'b"), r"a\\''b");
-        assert_eq!(sanitize_sql_string("abc\0def"), "abcdef");
-        assert_eq!(sanitize_sql_string("normal;"), "normal");
-        assert_eq!(sanitize_sql_string("val' -- comment"), "val''  comment");
-        assert_eq!(sanitize_sql_string("val' /* block */"), "val''  block ");
-        assert_eq!(sanitize_sql_string("a--b--c"), "abc");
-        assert_eq!(
-            sanitize_sql_string("'; DROP TABLE items;--"),
-            "'' DROP TABLE items"
-        );
-    }
-
-    #[test]
     fn test_is_valid_id() {
-        // Valid UUIDs
         assert!(is_valid_id("550e8400-e29b-41d4-a716-446655440000"));
         assert!(is_valid_id("abcdef0123456789"));
-        // Invalid
         assert!(!is_valid_id(""));
         assert!(!is_valid_id("'; DROP TABLE items;--"));
         assert!(!is_valid_id("hello world"));
         assert!(!is_valid_id("abc\0def"));
-        // Too long
         assert!(!is_valid_id(&"a".repeat(65)));
     }
 
     #[test]
-    fn test_detect_content_type_yaml_not_prose() {
-        // Fix #11: Prose with colons should NOT be detected as YAML
-        let prose = "Dear John:\nI wanted to write you about something.\nSubject: important matter";
-        let detected = detect_content_type(prose);
-        assert_ne!(
-            detected,
-            ContentType::Yaml,
-            "Prose with colons should not be detected as YAML"
+    fn test_build_fts5_query_sanitizes_operators_and_punctuation() {
+        assert_eq!(
+            build_fts5_query("error: ECONNRESET in /api/v2/auth (NOT retry)"),
+            Some("\"error\" OR \"ECONNRESET\" OR \"in\" OR \"api\" OR \"v2\" OR \"auth\" OR \"NOT\" OR \"retry\"".to_string())
         );
-
-        // Actual YAML should still be detected
-        let yaml = "server: localhost\nport: 8080\ndatabase: mydb";
-        let detected = detect_content_type(yaml);
-        assert_eq!(detected, ContentType::Yaml);
+        assert_eq!(build_fts5_query("!!! --- ???"), None);
     }
 
     #[test]
-    fn test_detect_content_type_yaml_with_separator() {
-        let yaml = "---\nname: test\nversion: 1.0";
-        let detected = detect_content_type(yaml);
-        assert_eq!(detected, ContentType::Yaml);
+    fn test_detect_content_type_yaml_not_prose() {
+        let prose = "Dear John:\nI wanted to write you about something.\nSubject: important matter";
+        assert_ne!(detect_content_type(prose), ContentType::Yaml);
+
+        let yaml = "server: localhost\nport: 8080\ndatabase: mydb";
+        assert_eq!(detect_content_type(yaml), ContentType::Yaml);
+
+        let yaml_sep = "---\nname: test\nversion: 1.0";
+        assert_eq!(detect_content_type(yaml_sep), ContentType::Yaml);
     }
 
-    use crate::embedder::EMBEDDING_DIM;
-
-    /// Build the old item schema (v1) that included a `tags` column.
-    fn old_item_schema() -> Schema {
-        Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("content", DataType::Utf8, false),
-            Field::new("project_id", DataType::Utf8, true),
-            Field::new("tags", DataType::Utf8, true), // removed in v2
-            Field::new("is_chunked", DataType::Boolean, false),
-            Field::new("created_at", DataType::Int64, false),
-            Field::new(
-                "vector",
-                DataType::FixedSizeList(
-                    Arc::new(Field::new("item", DataType::Float32, true)),
-                    EMBEDDING_DIM as i32,
-                ),
-                false,
-            ),
-        ])
-    }
-
-    /// Create a RecordBatch with old schema for migration testing.
-    fn old_item_batch(id: &str, content: &str) -> RecordBatch {
-        let schema = Arc::new(old_item_schema());
-        let vector_values = Float32Array::from(vec![0.0f32; EMBEDDING_DIM]);
-        let vector_field = Arc::new(Field::new("item", DataType::Float32, true));
-        let vector = FixedSizeListArray::try_new(
-            vector_field,
-            EMBEDDING_DIM as i32,
-            Arc::new(vector_values),
-            None,
-        )
-        .unwrap();
-
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(vec![id])),
-                Arc::new(StringArray::from(vec![content])),
-                Arc::new(StringArray::from(vec![None::<&str>])), // project_id
-                Arc::new(StringArray::from(vec![None::<&str>])), // tags
-                Arc::new(BooleanArray::from(vec![false])),
-                Arc::new(Int64Array::from(vec![1700000000i64])),
-                Arc::new(vector),
-            ],
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_migrate_schema_preserves_data() {
+    #[test]
+    fn test_crud_ordering_and_cascade_delete() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("data");
+        let db_path = tmp.path().join("sand.db");
+        let mut db = Database::open(&db_path, Some("proj-a".to_string())).unwrap();
 
-        // Create a LanceDB connection with old schema and 2 rows
-        let db_conn = lancedb::connect(db_path.to_str().unwrap())
-            .execute()
-            .await
+        let mut old = Item::new("older project note").with_project_id("proj-a");
+        old.created_at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        old.embedding = unit_vec(4, 0);
+
+        let mut newer = Item::new("newer project note").with_project_id("proj-a");
+        newer.created_at = Utc.timestamp_opt(1_700_000_500, 0).unwrap();
+        newer.is_chunked = true;
+        newer.embedding = unit_vec(4, 1);
+
+        let mut global = Item::new("global preference");
+        global.embedding = unit_vec(4, 2);
+
+        let mut chunk = Chunk::new(&newer.id, 0, "chunk body");
+        chunk.embedding = unit_vec(4, 1);
+
+        db.insert_item_and_chunks(&old, &[]).unwrap();
+        db.insert_item_and_chunks(&newer, &[chunk]).unwrap();
+        db.insert_item_and_chunks(&global, &[]).unwrap();
+
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.item_count, 3);
+        assert_eq!(stats.chunk_count, 1);
+
+        // Newest first
+        let proj = db.list_items(Some(10), crate::ListScope::Project).unwrap();
+        assert_eq!(proj.len(), 2);
+        assert_eq!(proj[0].id, newer.id);
+        assert_eq!(proj[1].id, old.id);
+
+        let globals = db.list_items(Some(10), crate::ListScope::Global).unwrap();
+        assert_eq!(globals.len(), 1);
+        assert_eq!(globals[0].id, global.id);
+
+        // Deleting parent item cascades to chunks
+        assert!(db.delete_item(&newer.id).unwrap());
+        assert!(!db.delete_item(&newer.id).unwrap());
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.item_count, 2);
+        assert_eq!(stats.chunk_count, 0);
+    }
+
+    #[test]
+    fn test_hybrid_search_unions_fts_only_keyword_hits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut db = Database::open(tmp.path().join("sand.db"), None).unwrap();
+
+        // Item with orthogonal vector (0.0 cosine to query) but exact keyword match
+        let mut kw_item = Item::new("Fix ECONNRESET error in proxy pool");
+        kw_item.embedding = unit_vec(4, 1);
+        db.insert_item_and_chunks(&kw_item, &[]).unwrap();
+
+        // Item with high vector similarity but no keyword match
+        let mut vec_item = Item::new("Frontend theme uses dark mode");
+        vec_item.embedding = unit_vec(4, 0);
+        db.insert_item_and_chunks(&vec_item, &[]).unwrap();
+
+        let results = db
+            .search_items_with_embedding("ECONNRESET", &unit_vec(4, 0), 5)
             .unwrap();
-
-        let schema = Arc::new(old_item_schema());
-        let batch1 = old_item_batch("aaaa0001", "first item content");
-        let batch2 = old_item_batch("bbbb0002", "second item content");
-        let batches = RecordBatchIterator::new(vec![Ok(batch1), Ok(batch2)], schema);
-        db_conn
-            .create_table(
-                "items",
-                Box::new(batches) as Box<dyn RecordBatchReader + Send>,
-            )
-            .execute()
-            .await
-            .unwrap();
-        drop(db_conn);
-
-        // Open via Database (triggers auto-migration in ensure_tables)
-        let embedder = Arc::new(Embedder::new().unwrap());
-        let db = Database::open_with_embedder(&db_path, None, embedder)
-            .await
-            .unwrap();
-
-        // Verify migration happened: no tags column
-        let needs_migration = db.check_needs_migration().await.unwrap();
+        let ids: Vec<&str> = results.iter().map(|r| r.id.as_str()).collect();
         assert!(
-            !needs_migration,
-            "Schema should be migrated (no tags column)"
+            ids.contains(&kw_item.id.as_str()),
+            "FTS5-only keyword hit must not be dropped: {ids:?}"
         );
-
-        // Verify data preserved
-        let item_a = db.get_item("aaaa0001").await.unwrap();
-        assert!(item_a.is_some(), "Item aaaa0001 should be preserved");
-        assert_eq!(item_a.unwrap().content, "first item content");
-
-        let item_b = db.get_item("bbbb0002").await.unwrap();
-        assert!(item_b.is_some(), "Item bbbb0002 should be preserved");
-        assert_eq!(item_b.unwrap().content, "second item content");
-
-        // Verify row count
-        let stats = db.stats().await.unwrap();
-        assert_eq!(stats.item_count, 2, "Should have 2 items after migration");
+        assert!(ids.contains(&vec_item.id.as_str()));
     }
 
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_recover_case_a_only_staging() {
+    #[test]
+    fn test_find_similar_excludes_self_before_limit() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("data");
+        let mut db = Database::open(tmp.path().join("sand.db"), None).unwrap();
 
-        // Create only items_migrated (staging) table, no items table
-        let db_conn = lancedb::connect(db_path.to_str().unwrap())
-            .execute()
-            .await
+        let mut a = Item::new("first");
+        a.embedding = unit_vec(4, 0);
+        let mut b = Item::new("second");
+        b.embedding = unit_vec(4, 0);
+        db.insert_item_and_chunks(&a, &[]).unwrap();
+        db.insert_item_and_chunks(&b, &[]).unwrap();
+
+        let conflicts = db
+            .find_similar_items_by_vector(&a.embedding, Some(&a.id), 0.85, 1)
             .unwrap();
-
-        let schema = Arc::new(item_schema(EMBEDDING_DIM));
-        let vector_values = Float32Array::from(vec![0.0f32; EMBEDDING_DIM]);
-        let vector_field = Arc::new(Field::new("item", DataType::Float32, true));
-        let vector = FixedSizeListArray::try_new(
-            vector_field,
-            EMBEDDING_DIM as i32,
-            Arc::new(vector_values),
-            None,
-        )
-        .unwrap();
-
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["5a0001"])),
-                Arc::new(StringArray::from(vec!["staging content"])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
-                Arc::new(BooleanArray::from(vec![false])),
-                Arc::new(Int64Array::from(vec![1700000000i64])),
-                Arc::new(vector),
-            ],
-        )
-        .unwrap();
-
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        db_conn
-            .create_table(
-                "items_migrated",
-                Box::new(batches) as Box<dyn RecordBatchReader + Send>,
-            )
-            .execute()
-            .await
-            .unwrap();
-        drop(db_conn);
-
-        // Open via Database — recovery should restore items from staging
-        let embedder = Arc::new(Embedder::new().unwrap());
-        let db = Database::open_with_embedder(&db_path, None, embedder)
-            .await
-            .unwrap();
-
-        // Verify item was recovered
-        let item = db.get_item("5a0001").await.unwrap();
-        assert!(item.is_some(), "Item should be recovered from staging");
-        assert_eq!(item.unwrap().content, "staging content");
-
-        // Verify staging table was cleaned up
-        let table_names = db.db.table_names().execute().await.unwrap();
-        assert!(
-            !table_names.contains(&"items_migrated".to_string()),
-            "Staging table should be dropped"
-        );
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].id, b.id);
     }
 
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_recover_case_b_both_old_schema() {
+    #[test]
+    fn test_model_mismatch_is_rejected_when_non_empty() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("data");
+        let mut db = Database::open(tmp.path().join("sand.db"), None).unwrap();
+        db.ensure_model(EmbeddingModel::AllMiniLmL6V2).unwrap();
 
-        // Create both items (old schema) and items_migrated
-        let db_conn = lancedb::connect(db_path.to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
+        let mut item = Item::new("hello");
+        item.embedding = unit_vec(4, 0);
+        db.insert_item_and_chunks(&item, &[]).unwrap();
 
-        // items with old schema
-        let old_schema = Arc::new(old_item_schema());
-        let batch = old_item_batch("01d0001", "old content");
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], old_schema);
-        db_conn
-            .create_table(
-                "items",
-                Box::new(batches) as Box<dyn RecordBatchReader + Send>,
-            )
-            .execute()
-            .await
-            .unwrap();
-
-        // items_migrated (leftover from failed migration)
-        let new_schema = Arc::new(item_schema(EMBEDDING_DIM));
-        db_conn
-            .create_empty_table("items_migrated", new_schema)
-            .execute()
-            .await
-            .unwrap();
-        drop(db_conn);
-
-        // Open via Database — recovery should drop staging, then re-run migration
-        let embedder = Arc::new(Embedder::new().unwrap());
-        let db = Database::open_with_embedder(&db_path, None, embedder)
-            .await
-            .unwrap();
-
-        // Verify migration completed (no tags column)
-        let needs_migration = db.check_needs_migration().await.unwrap();
-        assert!(!needs_migration, "Should have migrated after recovery");
-
-        // Verify data preserved
-        let item = db.get_item("01d0001").await.unwrap();
-        assert!(
-            item.is_some(),
-            "Item should be preserved through recovery + migration"
-        );
-
-        // Verify staging dropped
-        let table_names = db.db.table_names().execute().await.unwrap();
-        assert!(
-            !table_names.contains(&"items_migrated".to_string()),
-            "Staging table should be dropped"
-        );
+        let err = db.ensure_model(EmbeddingModel::BgeSmallEnV15).unwrap_err();
+        assert!(err.to_string().contains("all-MiniLM-L6-v2"));
+        assert!(err.to_string().contains("bge-small-en-v1.5"));
     }
 
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_recover_case_c_both_new_schema() {
+    #[test]
+    fn test_legacy_lancedb_dir_gives_clear_error() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("data");
+        let legacy = tmp.path().join("data");
+        std::fs::create_dir_all(legacy.join("items.lance")).unwrap();
 
-        // Create items (new schema) and leftover items_migrated
-        let db_conn = lancedb::connect(db_path.to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-
-        let new_schema = Arc::new(item_schema(EMBEDDING_DIM));
-
-        // items with new schema
-        let vector_values = Float32Array::from(vec![0.0f32; EMBEDDING_DIM]);
-        let vector_field = Arc::new(Field::new("item", DataType::Float32, true));
-        let vector = FixedSizeListArray::try_new(
-            vector_field,
-            EMBEDDING_DIM as i32,
-            Arc::new(vector_values),
-            None,
-        )
-        .unwrap();
-
-        let batch = RecordBatch::try_new(
-            new_schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["0e0001"])),
-                Arc::new(StringArray::from(vec!["new content"])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
-                Arc::new(BooleanArray::from(vec![false])),
-                Arc::new(Int64Array::from(vec![1700000000i64])),
-                Arc::new(vector),
-            ],
-        )
-        .unwrap();
-
-        let batches = RecordBatchIterator::new(vec![Ok(batch)], new_schema.clone());
-        db_conn
-            .create_table(
-                "items",
-                Box::new(batches) as Box<dyn RecordBatchReader + Send>,
-            )
-            .execute()
-            .await
-            .unwrap();
-
-        // Leftover staging table
-        db_conn
-            .create_empty_table("items_migrated", new_schema)
-            .execute()
-            .await
-            .unwrap();
-        drop(db_conn);
-
-        // Open via Database — recovery should just drop staging
-        let embedder = Arc::new(Embedder::new().unwrap());
-        let db = Database::open_with_embedder(&db_path, None, embedder)
-            .await
-            .unwrap();
-
-        // Verify data intact
-        let item = db.get_item("0e0001").await.unwrap();
-        assert!(item.is_some(), "Item should be untouched");
-        assert_eq!(item.unwrap().content, "new content");
-
-        // Verify staging dropped
-        let table_names = db.db.table_names().execute().await.unwrap();
-        assert!(
-            !table_names.contains(&"items_migrated".to_string()),
-            "Staging table should be dropped"
-        );
+        let err = Database::open(&legacy, None).err().unwrap();
+        assert!(err.to_string().contains("legacy LanceDB"));
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore] // requires model download
-    async fn test_store_item_without_project_id_stays_global() {
+    fn test_store_and_fts_roundtrip_with_embedder() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("data");
-        let project_id = "00000000000000000000000000000000000000aa";
-
-        let mut db = Database::open_with_project(&db_path, Some(project_id.to_string()))
-            .await
-            .unwrap();
-
-        let global_id = db
-            .store_item(Item::new("global note about tabs over spaces"))
-            .await
-            .unwrap()
-            .id;
-        let project_item_id = db
-            .store_item(Item::new("project note").with_project_id(project_id))
-            .await
-            .unwrap()
-            .id;
-
-        let global_item = db.get_item(&global_id).await.unwrap().unwrap();
-        assert_eq!(global_item.project_id, None);
-
-        let global = db
-            .list_items(Some(10), crate::ListScope::Global)
-            .await
-            .unwrap();
-        let ids: Vec<&str> = global.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, vec![global_id.as_str()]);
-
-        let project = db
-            .list_items(Some(10), crate::ListScope::Project)
-            .await
-            .unwrap();
-        let ids: Vec<&str> = project.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, vec![project_item_id.as_str()]);
-
-        let all = db
-            .list_items(Some(10), crate::ListScope::All)
-            .await
-            .unwrap();
-        assert_eq!(all.len(), 2);
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_fts_finds_new_replaced_and_forgotten_notes_without_rebuild() {
-        async fn fts_ids(db: &Database, query: &str) -> Vec<String> {
-            let table = db.items_table.as_ref().unwrap();
-            let hits = db.fts_rank_items(table, query, 10).await.unwrap();
-            hits.into_keys().collect()
-        }
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = tmp.path().join("data");
-        let mut db = Database::open(&path).await.unwrap();
-        db.store_item(Item::new("note about tabs")).await.unwrap();
-        // the reopen creates the FTS index
-        let mut db = Database::open(&path).await.unwrap();
+        let embedder = Embedder::new().unwrap();
+        let mut db = Database::open(tmp.path().join("sand.db"), None).unwrap();
 
         let old = db
-            .store_item(Item::new("note about quokka"))
-            .await
+            .store_item(Item::new("note about quokka"), &embedder)
             .unwrap()
             .id;
-        assert_eq!(fts_ids(&db, "quokka").await, vec![old.clone()]);
+        let hits = db.search_items("quokka", 5, &embedder).unwrap();
+        assert_eq!(hits[0].id, old);
 
-        let version = db.items_table.as_ref().unwrap().version().await.unwrap();
-        let mut db = Database::open(&path).await.unwrap();
-        db.search_items("quokka", 5, ItemFilters::default())
-            .await
-            .unwrap();
-        let table = db.items_table.clone().unwrap();
-        assert_eq!(table.version().await.unwrap(), version, "index rebuilt");
-
-        db.optimize_tables(&CompactConfig::default()).await.unwrap();
-        let stats = table.index_stats("content_idx").await.unwrap().unwrap();
-        assert_eq!(stats.num_unindexed_rows, 0);
-
-        // replace, as the backend does it: store the new note, delete the old one
         let new = db
-            .store_item(Item::new("note about wombat"))
-            .await
+            .store_item(Item::new("note about wombat"), &embedder)
             .unwrap()
             .id;
-        db.delete_item(&old).await.unwrap();
-        assert!(fts_ids(&db, "quokka").await.is_empty());
-        assert_eq!(fts_ids(&db, "wombat").await, vec![new.clone()]);
+        db.delete_item(&old).unwrap();
 
-        db.delete_item(&new).await.unwrap();
-        assert!(fts_ids(&db, "wombat").await.is_empty());
-    }
-
-    #[tokio::test]
-    #[ignore] // requires model download
-    async fn test_list_items_rejects_invalid_project_id() {
-        // outside git the project id can come from a `.sediment/config` file
-        let tmp = tempfile::TempDir::new().unwrap();
-        let db_path = tmp.path().join("data");
-        let malicious_pid = "'; DROP TABLE items;--".to_string();
-
-        let mut db = Database::open_with_project(&db_path, Some(malicious_pid))
-            .await
-            .unwrap();
-        // without an items table list returns before the check
-        db.store_item(Item::new("global note")).await.unwrap();
-
-        let result = db.list_items(Some(10), crate::ListScope::Project).await;
-
-        assert!(result.is_err(), "Should reject invalid project_id");
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("Invalid project_id"),
-            "Error should mention invalid project_id, got: {}",
-            err_msg
-        );
-    }
-
-    /// Copy `tests/fixtures/<name>` into a temporary directory.
-    fn copy_fixture(name: &str) -> tempfile::TempDir {
-        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let target = to.join(entry.file_name());
-                if entry.file_type().unwrap().is_dir() {
-                    copy_dir(&entry.path(), &target);
-                } else {
-                    std::fs::copy(entry.path(), target).unwrap();
-                }
-            }
-        }
-        let tmp = tempfile::TempDir::new().unwrap();
-        copy_dir(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures")
-                .join(name),
-            tmp.path(),
-        );
-        tmp
-    }
-
-    #[tokio::test]
-    async fn test_opens_store_written_by_sediment_0_5_1() {
-        // lancedb 0.17 wrote the fixture (lance file format 2.0); dependency updates must keep reading it
-        let tmp = copy_fixture("sediment-0.5.1");
-        let db = lancedb::connect(tmp.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = db.open_table("items").execute().await.unwrap();
-
-        let batches: Vec<RecordBatch> = table
-            .query()
-            .execute()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let mut contents: Vec<String> = batches
-            .iter()
-            .flat_map(|b| batch_to_items(b).unwrap())
-            .map(|item| item.content)
-            .collect();
-        contents.sort();
-        assert_eq!(
-            contents,
-            [
-                "[fact] fixture note one: written by sediment 0.5.1 with lancedb 0.17",
-                "[pref] fixture note two: an old store must open after a dependency update",
-            ]
-        );
-
-        // the fixture has no FTS index; open creates it
-        table
-            .create_index(&["content"], fts_index())
-            .execute()
-            .await
-            .unwrap();
-        let hits: Vec<RecordBatch> = table
-            .query()
-            .full_text_search(FullTextSearchQuery::new("dependency".to_string()))
-            .execute()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(hits.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_optimize_extends_legacy_vector_index() {
-        // lancedb 0.17 built the fixture's IVF_PQ index in lance's v1 format; lance 14 panicked when optimizing it
-        let tmp = copy_fixture("lancedb-0.17-ivf-pq");
-        let db = lancedb::connect(tmp.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = db.open_table("items").execute().await.unwrap();
-        let stats = table.index_stats("vector_idx").await.unwrap().unwrap();
-        assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (256, 4));
-
-        optimize_table("items", &table, &CompactConfig::default()).await;
-
-        let stats = table.index_stats("vector_idx").await.unwrap().unwrap();
-        assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (260, 0));
-    }
-
-    #[tokio::test]
-    async fn test_optimize_rebuilds_legacy_fts_index() {
-        // lancedb 0.17 built the fixture's FTS index; lance 4 panics when compaction remaps it
-        let tmp = copy_fixture("lancedb-0.17-fts");
-        let db = lancedb::connect(tmp.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = db.open_table("items").execute().await.unwrap();
-        // compaction rewrites the indexed fragment only when it has deletions
-        table.delete("id = 'b'").await.unwrap();
-
-        let (compacted, _) = optimize_table("items", &table, &CompactConfig::default()).await;
-        assert!(compacted);
-
-        let stats = table.index_stats("content_idx").await.unwrap().unwrap();
-        assert_eq!((stats.num_indexed_rows, stats.num_unindexed_rows), (2, 0));
+        let quokka_hits = db.fts_rank_items("quokka", 5);
+        assert!(quokka_hits.is_empty());
+        let wombat_hits = db.fts_rank_items("wombat", 5);
+        assert!(wombat_hits.contains_key(&new));
     }
 }
