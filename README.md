@@ -13,7 +13,7 @@ sand is a hard fork of [Sediment](https://github.com/rendro/sediment) by [rendro
 
 ## Install
 
-Releases contain a prebuilt binary for Linux x86_64 (requires glibc 2.34+):
+Releases contain static `musl` binaries for Linux (`x86_64` and `aarch64` — runs on any distribution including Alpine and NixOS, with no `glibc` version requirement) and prebuilt binaries for macOS (`aarch64` Apple Silicon and `x86_64`, accelerated via Apple's `Accelerate` framework):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fosskar/sand/main/install.sh | sh
@@ -39,7 +39,8 @@ With Nix, `nix run github:fosskar/sand` runs it, and `packages.<system>.sand` in
   - Age decay is measured from `created_at` (never reset on recall), keeping newer versions ranked above superseded ones.
   - Removed Sediment's access-frequency and trust bonuses, which caused earlier recalls to bias unrelated later queries.
   - Consolidation merges only notes with identical normalized text; similar notes with distinct facts are linked (`RELATED`) rather than deleted.
-- **Better embedding support**: Fixes CLS pooling for `bge-small-en-v1.5` and `bge-base-en-v1.5`, adds `MongoDB/mdbr-leaf-ir` (`mdbr-leaf-ir`), verifies SHA-256 hashes in memory before parsing, and records the active model in database metadata so models are never silently mixed.
+- **Better embedding support**: Defaults to **`mdbr-leaf-ir`** (`MongoDB/mdbr-leaf-ir`, 384-dim) for new databases while automatically using the model recorded in `meta` on existing databases; fixes CLS pooling for `bge-small-en-v1.5`, `bge-base-en-v1.5`, and Snowflake Arctic models; verifies SHA-256 hashes and mmaps verified weights zero-copy for fast `hook recall` cold starts.
+- **Dynamic workspace switching (MCP `roots`)**: Automatically follows workspace changes via `roots/list` and `notifications/roots/list_changed`, falling back to the starting directory when a client does not advertise `roots`.
 - **Zero marker directories**: Git repositories derive their project ID from the root commit hash on every start; non-git folders store a UUID in `sand.db`.
 - **Portable JSONL `export` / `import`**: Back up, migrate from pre-SQLite releases, or re-embed your entire store when switching embedding models.
 - **`sand hook recall`**: Automatic memory injection for Claude Code and Codex `UserPromptSubmit` hooks.
@@ -156,7 +157,7 @@ All commands (except `export`, which always writes JSONL) support `--json` for m
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SAND_DB` | `~/.sand/sand.db` | Override SQLite database path. Useful for ephemeral or isolated storage. |
-| `SAND_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Override embedding model (`all-MiniLM-L6-v2`, `mdbr-leaf-ir`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5`, `e5-small-v2`). Switching models requires a fresh DB or `sand export` + `sand import`. |
+| `SAND_EMBEDDING_MODEL` | `mdbr-leaf-ir` *(new DBs)* | Override embedding model (`mdbr-leaf-ir`, `all-MiniLM-L6-v2`, `snowflake-arctic-embed-xs`, `snowflake-arctic-embed-s`, `bge-small-en-v1.5`, `bge-base-en-v1.5`, `e5-small-v2`). When unset, existing databases automatically load the model recorded in their metadata. |
 
 Example — use a throwaway database for a task:
 

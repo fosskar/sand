@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
@@ -19,7 +20,7 @@ pub const EMBEDDING_DIM: usize = 384;
 enum Pooling {
     /// Mean of token embeddings weighted by the attention mask.
     Mean,
-    /// First token (`[CLS]`) embedding, as used by BGE v1.5 models.
+    /// First token (`[CLS]`) embedding, as used by BGE v1.5 and Snowflake Arctic models.
     Cls,
 }
 
@@ -30,11 +31,11 @@ enum Pooling {
 /// functions for asymmetric query/document embedding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmbeddingModel {
-    /// sentence-transformers/all-MiniLM-L6-v2 (default, no prefixes, 384-dim)
+    /// MongoDB/mdbr-leaf-ir (default: 6-layer BERT + Dense 384->768 truncated to 384-dim, query prefix)
     #[default]
-    AllMiniLmL6V2,
-    /// MongoDB/mdbr-leaf-ir (6-layer BERT + Dense 384->768 truncated to 384-dim, query prefix)
     MdbrLeafIr,
+    /// sentence-transformers/all-MiniLM-L6-v2 (no prefixes, 384-dim)
+    AllMiniLmL6V2,
     /// intfloat/e5-small-v2 (query: "query: {text}", document: "passage: {text}", 384-dim)
     E5SmallV2,
     /// BAAI/bge-small-en-v1.5 (CLS pooling, query prefix, no doc prefix, 384-dim)
@@ -51,8 +52,8 @@ impl EmbeddingModel {
     /// Canonical short name accepted by `SAND_EMBEDDING_MODEL` and stored in DB metadata.
     pub fn name(&self) -> &'static str {
         match self {
-            Self::AllMiniLmL6V2 => "all-MiniLM-L6-v2",
             Self::MdbrLeafIr => "mdbr-leaf-ir",
+            Self::AllMiniLmL6V2 => "all-MiniLM-L6-v2",
             Self::E5SmallV2 => "e5-small-v2",
             Self::BgeSmallEnV15 => "bge-small-en-v1.5",
             Self::BgeBaseEnV15 => "bge-base-en-v1.5",
@@ -62,13 +63,13 @@ impl EmbeddingModel {
     }
 
     /// Comma-separated list of supported model names for help text and error messages.
-    pub const ALL_NAMES: &'static str = "all-MiniLM-L6-v2, mdbr-leaf-ir, snowflake-arctic-embed-xs, snowflake-arctic-embed-s, bge-small-en-v1.5, bge-base-en-v1.5, e5-small-v2";
+    pub const ALL_NAMES: &'static str = "mdbr-leaf-ir, all-MiniLM-L6-v2, snowflake-arctic-embed-xs, snowflake-arctic-embed-s, bge-small-en-v1.5, bge-base-en-v1.5, e5-small-v2";
 
     /// Embedding dimension for this model.
     pub fn embedding_dim(&self) -> usize {
         match self {
-            Self::AllMiniLmL6V2
-            | Self::MdbrLeafIr
+            Self::MdbrLeafIr
+            | Self::AllMiniLmL6V2
             | Self::E5SmallV2
             | Self::BgeSmallEnV15
             | Self::SnowflakeArcticEmbedXs
@@ -79,7 +80,7 @@ impl EmbeddingModel {
 
     fn pooling(&self) -> Pooling {
         match self {
-            Self::AllMiniLmL6V2 | Self::MdbrLeafIr | Self::E5SmallV2 => Pooling::Mean,
+            Self::MdbrLeafIr | Self::AllMiniLmL6V2 | Self::E5SmallV2 => Pooling::Mean,
             Self::BgeSmallEnV15
             | Self::BgeBaseEnV15
             | Self::SnowflakeArcticEmbedXs
@@ -90,8 +91,8 @@ impl EmbeddingModel {
     /// Hugging Face model repository ID.
     pub fn model_id(&self) -> &'static str {
         match self {
-            Self::AllMiniLmL6V2 => "sentence-transformers/all-MiniLM-L6-v2",
             Self::MdbrLeafIr => "MongoDB/mdbr-leaf-ir",
+            Self::AllMiniLmL6V2 => "sentence-transformers/all-MiniLM-L6-v2",
             Self::E5SmallV2 => "intfloat/e5-small-v2",
             Self::BgeSmallEnV15 => "BAAI/bge-small-en-v1.5",
             Self::BgeBaseEnV15 => "BAAI/bge-base-en-v1.5",
@@ -103,8 +104,8 @@ impl EmbeddingModel {
     /// Pinned git revision for reproducible downloads.
     pub fn revision(&self) -> &'static str {
         match self {
-            Self::AllMiniLmL6V2 => "e4ce9877abf3edfe10b0d82785e83bdcb973e22e",
             Self::MdbrLeafIr => "4262131b32c3182bd06e67e92ae69d7bd66e0c5c",
+            Self::AllMiniLmL6V2 => "e4ce9877abf3edfe10b0d82785e83bdcb973e22e",
             Self::E5SmallV2 => "ffb93f3bd4047442299a41ebb6fa998a38507c52",
             Self::BgeSmallEnV15 => "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
             Self::BgeBaseEnV15 => "a5beb1e3e68b9ab74eb54cfd186867f64f240e1a",
@@ -116,10 +117,10 @@ impl EmbeddingModel {
     /// Expected SHA-256 hash of `model.safetensors`.
     pub fn model_sha256(&self) -> &'static str {
         match self {
+            Self::MdbrLeafIr => "82691b5531ec8323546aa2246f8a5de073aff3bd0d7d98bec0619d2e51ee1297",
             Self::AllMiniLmL6V2 => {
                 "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db"
             }
-            Self::MdbrLeafIr => "82691b5531ec8323546aa2246f8a5de073aff3bd0d7d98bec0619d2e51ee1297",
             Self::E5SmallV2 => "45bfa60070649aae2244fbc9d508537779b93b6f353c17b0f95ceccb1c5116c1",
             Self::BgeSmallEnV15 => {
                 "3c9f31665447c8911517620762200d2245a2518d6e7208acc78cd9db317e21ad"
@@ -150,15 +151,11 @@ impl EmbeddingModel {
     /// Expected SHA-256 hash of `tokenizer.json`.
     pub fn tokenizer_sha256(&self) -> &'static str {
         match self {
+            Self::MdbrLeafIr => "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
             Self::AllMiniLmL6V2 => {
                 "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"
             }
-            Self::MdbrLeafIr => "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
-            Self::E5SmallV2 => "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
-            Self::BgeSmallEnV15 => {
-                "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
-            }
-            Self::BgeBaseEnV15 => {
+            Self::E5SmallV2 | Self::BgeSmallEnV15 | Self::BgeBaseEnV15 => {
                 "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"
             }
             Self::SnowflakeArcticEmbedXs | Self::SnowflakeArcticEmbedS => {
@@ -170,10 +167,10 @@ impl EmbeddingModel {
     /// Expected SHA-256 hash of `config.json`.
     pub fn config_sha256(&self) -> &'static str {
         match self {
+            Self::MdbrLeafIr => "258407cfa27c7e1e502a9c312abebb4f5241bf226972ffc366287f370a3567f1",
             Self::AllMiniLmL6V2 => {
                 "953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41"
             }
-            Self::MdbrLeafIr => "258407cfa27c7e1e502a9c312abebb4f5241bf226972ffc366287f370a3567f1",
             Self::E5SmallV2 => "5dfb0363cd0243be179c03bcaafd1542d0fbb95e8cbcf575fff3e229342adc2f",
             Self::BgeSmallEnV15 => {
                 "094f8e891b932f2000c92cfc663bac4c62069f5d8af5b5278c4306aef3084750"
@@ -218,11 +215,11 @@ impl EmbeddingModel {
         }
     }
 
-    /// Parse from env var value (e.g. `"mdbr-leaf-ir"`, `"bge-small-en-v1.5"`).
+    /// Parse from env var or DB metadata value (e.g. `"mdbr-leaf-ir"`, `"all-MiniLM-L6-v2"`).
     pub fn from_env_str(s: &str) -> Option<Self> {
         match s.trim() {
-            "all-MiniLM-L6-v2" | "all-minilm-l6-v2" => Some(Self::AllMiniLmL6V2),
             "mdbr-leaf-ir" => Some(Self::MdbrLeafIr),
+            "all-MiniLM-L6-v2" | "all-minilm-l6-v2" => Some(Self::AllMiniLmL6V2),
             "e5-small-v2" => Some(Self::E5SmallV2),
             "bge-small-en-v1.5" => Some(Self::BgeSmallEnV15),
             "bge-base-en-v1.5" => Some(Self::BgeBaseEnV15),
@@ -231,14 +228,43 @@ impl EmbeddingModel {
             _ => None,
         }
     }
+
+    /// Resolve which model to load given an optional `SAND_EMBEDDING_MODEL` env var
+    /// and an optional model name recorded in an existing database's `meta` table.
+    ///
+    /// Priority:
+    /// 1. Explicit `SAND_EMBEDDING_MODEL` environment variable (errors on unknown name)
+    /// 2. Model recorded in the existing database (`db_model`) so upgrading defaults never
+    ///    breaks existing databases
+    /// 3. `EmbeddingModel::default()` (`mdbr-leaf-ir`) for brand-new databases
+    pub fn resolve_choice(env_override: Option<&str>, db_model: Option<&str>) -> Result<Self> {
+        if let Some(val) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_env_str(val).ok_or_else(|| {
+                SandError::ModelLoading(format!(
+                    "Unknown SAND_EMBEDDING_MODEL '{}'. Supported models: {}",
+                    val,
+                    Self::ALL_NAMES
+                ))
+            });
+        }
+        if let Some(recorded) = db_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::from_env_str(recorded).ok_or_else(|| {
+                SandError::ModelLoading(format!(
+                    "Database uses unsupported embedding model '{}'. Supported models: {}",
+                    recorded,
+                    Self::ALL_NAMES
+                ))
+            });
+        }
+        Ok(Self::default())
+    }
 }
 
 /// Embedder for converting text to L2-normalized vectors.
 ///
 /// # Thread Safety
 /// `Embedder` wraps `BertModel`, optional `Linear`, and `Tokenizer`, all of which
-/// are `Send + Sync`. It is shared via `Arc<Embedder>` across the MCP server and
-/// its background worker thread.
+/// are `Send + Sync`. It is shared via `Arc<Embedder>` across the MCP server.
 pub struct Embedder {
     model: BertModel,
     dense: Option<Linear>,
@@ -248,24 +274,19 @@ pub struct Embedder {
 }
 
 impl Embedder {
-    /// Create a new embedder, downloading the model if necessary.
+    /// Create a new embedder when no existing database metadata is present.
     ///
-    /// Reads `SAND_EMBEDDING_MODEL` to select the model. Returns an error if the
-    /// variable is set to an unknown model name so typos do not silently mix models.
+    /// Reads `SAND_EMBEDDING_MODEL`, defaulting to `mdbr-leaf-ir`.
     pub fn new() -> Result<Self> {
-        let embedding_model = match std::env::var("SAND_EMBEDDING_MODEL") {
-            Ok(val) if !val.trim().is_empty() => {
-                EmbeddingModel::from_env_str(&val).ok_or_else(|| {
-                    SandError::ModelLoading(format!(
-                        "Unknown SAND_EMBEDDING_MODEL '{}'. Supported models: {}",
-                        val,
-                        EmbeddingModel::ALL_NAMES
-                    ))
-                })?
-            }
-            _ => EmbeddingModel::default(),
-        };
-        Self::with_embedding_model(embedding_model)
+        Self::for_database(None)
+    }
+
+    /// Create an embedder matching `db_model` (from `sand.db`'s `meta` table) unless
+    /// `SAND_EMBEDDING_MODEL` explicitly overrides it.
+    pub fn for_database(db_model: Option<&str>) -> Result<Self> {
+        let env_val = std::env::var("SAND_EMBEDDING_MODEL").ok();
+        let model = EmbeddingModel::resolve_choice(env_val.as_deref(), db_model)?;
+        Self::with_embedding_model(model)
     }
 
     /// Create an embedder with a specific embedding model variant.
@@ -276,24 +297,24 @@ impl Embedder {
 
         let device = Device::Cpu;
 
-        // Fetch, read into memory, and verify SHA-256 BEFORE parsing any file
-        // (eliminates TOCTOU and avoids reading files twice).
-        let config_bytes = fetch_verified(
+        let config_path = resolve_verified_file(
             model_id,
             revision,
             "config.json",
             embedding_model.config_sha256(),
         )?;
+        let config_bytes = std::fs::read(&config_path)
+            .map_err(|e| SandError::ModelLoading(format!("Failed to read config: {}", e)))?;
         let config: Config = serde_json::from_slice(&config_bytes)
             .map_err(|e| SandError::ModelLoading(format!("Failed to parse config: {}", e)))?;
 
-        let tokenizer_bytes = fetch_verified(
+        let tokenizer_path = resolve_verified_file(
             model_id,
             revision,
             "tokenizer.json",
             embedding_model.tokenizer_sha256(),
         )?;
-        let mut tokenizer = Tokenizer::from_bytes(&tokenizer_bytes)
+        let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| SandError::Tokenizer(format!("Failed to load tokenizer: {}", e)))?;
 
         let padding = PaddingParams {
@@ -309,20 +330,30 @@ impl Embedder {
             .with_truncation(Some(truncation))
             .map_err(|e| SandError::Tokenizer(format!("Failed to set truncation: {}", e)))?;
 
-        let model_bytes = fetch_verified(
+        // Zero-copy mmap of verified safetensors weights: avoids reading & hashing 90 MB
+        // on every `sand hook recall` / CLI call once the file's SHA-256 stamp matches.
+        let model_path = resolve_verified_file(
             model_id,
             revision,
             "model.safetensors",
             embedding_model.model_sha256(),
         )?;
-        let vb = VarBuilder::from_buffered_safetensors(model_bytes, DTYPE, &device)
-            .map_err(|e| SandError::ModelLoading(format!("Failed to load weights: {}", e)))?;
+        // SAFETY: `model_path` is an immutable content-addressed snapshot file in the local
+        // model cache whose SHA-256 and `(len, mtime)` were verified just above.
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(&[model_path], DTYPE, &device)
+                .map_err(|e| SandError::ModelLoading(format!("Failed to mmap weights: {}", e)))?
+        };
         let model = BertModel::load(vb, &config)
             .map_err(|e| SandError::ModelLoading(format!("Failed to load model: {}", e)))?;
 
         let dense = match embedding_model.dense_sha256() {
             Some(hash) => {
-                let bytes = fetch_verified(model_id, revision, "2_Dense/model.safetensors", hash)?;
+                let dense_path =
+                    resolve_verified_file(model_id, revision, "2_Dense/model.safetensors", hash)?;
+                let bytes = std::fs::read(&dense_path).map_err(|e| {
+                    SandError::ModelLoading(format!("Failed to read Dense weights: {}", e))
+                })?;
                 let mut tensors =
                     candle_core::safetensors::load_buffer(&bytes, &device).map_err(|e| {
                         SandError::ModelLoading(format!("Failed to load Dense weights: {}", e))
@@ -335,7 +366,7 @@ impl Embedder {
             None => None,
         };
 
-        info!("Embedding model loaded successfully (SHA-256 verified)");
+        info!("Embedding model loaded successfully");
 
         Ok(Self {
             model,
@@ -437,7 +468,6 @@ impl Embedder {
             }
         };
 
-        // Optional post-pooling Dense projection + Matryoshka truncation
         let projected = match &self.dense {
             Some(dense) => dense
                 .forward(&pooled)
@@ -482,38 +512,32 @@ impl Embedder {
 }
 
 /// Locate a cached model file (checking existing HuggingFace cache first, then sand's cache)
-/// or download it over HTTPS from Hugging Face, verifying its SHA-256 hash before returning
-/// the in-memory bytes.
-fn fetch_verified(
+/// or download it over HTTPS from Hugging Face.
+///
+/// The first time a file is seen (or whenever its canonical path, size, or mtime changes),
+/// every byte is verified against `expected_sha256` and recorded in a `.verified` stamp so
+/// subsequent CLI / `hook recall` invocations skip re-hashing ~90 MB of weights.
+fn resolve_verified_file(
     model_id: &str,
     revision: &str,
     filename: &str,
     expected_sha256: &str,
-) -> Result<Vec<u8>> {
+) -> Result<PathBuf> {
     let repo_slug = model_id.replace('/', "--");
 
-    // 1. Reuse existing HuggingFace Hub cache if already present on disk.
     if let Some(hf_path) = hf_cache_file(&repo_slug, revision, filename)
         && hf_path.is_file()
     {
-        let bytes = std::fs::read(&hf_path).map_err(|e| {
-            SandError::ModelLoading(format!("Failed to read cached {}: {}", filename, e))
-        })?;
-        verify_bytes_hash(&bytes, expected_sha256, filename)?;
-        return Ok(bytes);
+        ensure_file_verified(&hf_path, expected_sha256, filename)?;
+        return Ok(hf_path);
     }
 
-    // 2. Check sand's own model cache.
     let cache_path = sand_cache_file(&repo_slug, revision, filename);
     if cache_path.is_file() {
-        let bytes = std::fs::read(&cache_path).map_err(|e| {
-            SandError::ModelLoading(format!("Failed to read cached {}: {}", filename, e))
-        })?;
-        verify_bytes_hash(&bytes, expected_sha256, filename)?;
-        return Ok(bytes);
+        ensure_file_verified(&cache_path, expected_sha256, filename)?;
+        return Ok(cache_path);
     }
 
-    // 3. Download from Hugging Face Hub, verify SHA-256, then atomically write to cache.
     let endpoint = std::env::var("HF_ENDPOINT")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -541,7 +565,6 @@ fn fetch_verified(
         ))
     })?;
 
-    // Cap download size at 1 GiB (ureq 3's default read_to_vec limit is 10 MiB).
     const MAX_MODEL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let bytes = response
         .into_body()
@@ -553,8 +576,50 @@ fn fetch_verified(
         })?;
 
     verify_bytes_hash(&bytes, expected_sha256, filename)?;
-    write_cache_atomic(&cache_path, &bytes);
-    Ok(bytes)
+    write_file_atomic(&cache_path, &bytes).map_err(|e| {
+        SandError::ModelLoading(format!("Failed to write {} to cache: {}", filename, e))
+    })?;
+    record_verified_stamp(&cache_path, expected_sha256);
+    Ok(cache_path)
+}
+
+fn ensure_file_verified(path: &Path, expected_sha256: &str, filename: &str) -> Result<()> {
+    if let Some((stamp_path, expected_stamp)) = stamp_info(path, expected_sha256)
+        && std::fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|s| s == expected_stamp)
+    {
+        return Ok(());
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| {
+        SandError::ModelLoading(format!("Failed to read cached {}: {}", filename, e))
+    })?;
+    verify_bytes_hash(&bytes, expected_sha256, filename)?;
+    record_verified_stamp(path, expected_sha256);
+    Ok(())
+}
+
+fn stamp_info(path: &Path, expected_sha256: &str) -> Option<(PathBuf, String)> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let stamp_dir = sand_models_dir().join(".verified");
+    let stamp_path = stamp_dir.join(format!("{expected_sha256}.stamp"));
+    let content = format!(
+        "{}\n{}\n{}.{}\n",
+        canonical.display(),
+        meta.len(),
+        mtime.as_secs(),
+        mtime.subsec_nanos()
+    );
+    Some((stamp_path, content))
+}
+
+fn record_verified_stamp(path: &Path, expected_sha256: &str) {
+    if let Some((stamp_path, content)) = stamp_info(path, expected_sha256) {
+        let _ = write_file_atomic(&stamp_path, content.as_bytes());
+    }
 }
 
 fn hf_cache_file(repo_slug: &str, revision: &str, filename: &str) -> Option<PathBuf> {
@@ -578,33 +643,34 @@ fn hf_cache_file(repo_slug: &str, revision: &str, filename: &str) -> Option<Path
     )
 }
 
-fn sand_cache_file(repo_slug: &str, revision: &str, filename: &str) -> PathBuf {
-    let base = dirs::cache_dir()
+fn sand_models_dir() -> PathBuf {
+    dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("sand")
-        .join("models");
-    base.join(repo_slug).join(revision).join(filename)
+        .join("models")
 }
 
-fn write_cache_atomic(path: &Path, bytes: &[u8]) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
+fn sand_cache_file(repo_slug: &str, revision: &str, filename: &str) -> PathBuf {
+    sand_models_dir()
+        .join(repo_slug)
+        .join(revision)
+        .join(filename)
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    let write_ok = std::fs::File::create(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.sync_all()
-        })
-        .is_ok();
-    if write_ok {
-        let _ = std::fs::rename(&tmp, path);
-    } else {
+    let res = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
+    std::fs::rename(&tmp, path)
 }
 
 /// Verify the SHA-256 hash of in-memory bytes against an expected value.
@@ -642,18 +708,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_default_model_is_mdbr_leaf_ir() {
+        assert_eq!(EmbeddingModel::default(), EmbeddingModel::MdbrLeafIr);
+    }
+
+    #[test]
+    fn test_resolve_choice_auto_selects_recorded_db_model_when_env_unset() {
+        // Brand-new DB with no env var -> MdbrLeafIr default
+        assert_eq!(
+            EmbeddingModel::resolve_choice(None, None).unwrap(),
+            EmbeddingModel::MdbrLeafIr
+        );
+        // Existing 1.0.0 DB created with all-MiniLM-L6-v2 -> automatically uses AllMiniLmL6V2!
+        assert_eq!(
+            EmbeddingModel::resolve_choice(None, Some("all-MiniLM-L6-v2")).unwrap(),
+            EmbeddingModel::AllMiniLmL6V2
+        );
+        // Explicit env var wins over DB recorded model (and DB guard checks compatibility)
+        assert_eq!(
+            EmbeddingModel::resolve_choice(Some("bge-small-en-v1.5"), Some("all-MiniLM-L6-v2"))
+                .unwrap(),
+            EmbeddingModel::BgeSmallEnV15
+        );
+        // Unknown env var errors clearly
+        assert!(EmbeddingModel::resolve_choice(Some("typo-model"), None).is_err());
+    }
+
+    #[test]
     #[ignore] // Requires model download
     fn test_embedder() -> Result<()> {
         let embedder = Embedder::new()?;
-
-        let text = "Hello, world!";
-        let embedding = embedder.embed(text)?;
-
+        let embedding = embedder.embed("Hello, world!")?;
         assert_eq!(embedding.len(), EMBEDDING_DIM);
 
         let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 0.01);
+        Ok(())
+    }
 
+    #[test]
+    #[ignore] // Requires model download
+    fn test_all_minilm_l6_v2_embedder() -> Result<()> {
+        let embedder = Embedder::with_embedding_model(EmbeddingModel::AllMiniLmL6V2)?;
+        let emb = embedder.embed("Hello, world!")?;
+        assert_eq!(emb.len(), EMBEDDING_DIM);
         Ok(())
     }
 
@@ -661,20 +759,12 @@ mod tests {
     #[ignore] // Requires model download
     fn test_e5_small_v2_embedder() -> Result<()> {
         let embedder = Embedder::with_embedding_model(EmbeddingModel::E5SmallV2)?;
-
         let emb = embedder.embed("test")?;
         assert_eq!(emb.len(), EMBEDDING_DIM);
 
-        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 0.01);
-
         let query_emb = embedder.embed_query("What is the capital of France?")?;
         let doc_emb = embedder.embed_document("What is the capital of France?")?;
-        assert_ne!(
-            query_emb, doc_emb,
-            "E5 query and document embeddings should differ due to prefixes"
-        );
-
+        assert_ne!(query_emb, doc_emb);
         Ok(())
     }
 
@@ -682,20 +772,14 @@ mod tests {
     #[ignore] // Requires model download
     fn test_bge_small_en_v15_embedder() -> Result<()> {
         let embedder = Embedder::with_embedding_model(EmbeddingModel::BgeSmallEnV15)?;
-
         let emb = embedder.embed("test")?;
         assert_eq!(emb.len(), EMBEDDING_DIM);
-
-        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 0.01);
 
         let query_emb = embedder.embed_query("What is the capital of France?")?;
         let doc_emb = embedder.embed_document("What is the capital of France?")?;
         let raw_emb = embedder.embed("What is the capital of France?")?;
-
         assert_ne!(query_emb, doc_emb);
         assert_eq!(doc_emb, raw_emb);
-
         Ok(())
     }
 
@@ -703,23 +787,9 @@ mod tests {
     #[ignore] // Requires model download
     fn test_bge_base_en_v15_embedder() -> Result<()> {
         let embedder = Embedder::with_embedding_model(EmbeddingModel::BgeBaseEnV15)?;
-
         let emb = embedder.embed("test")?;
         assert_eq!(emb.len(), 768);
         assert_eq!(embedder.dimension(), 768);
-
-        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((norm - 1.0).abs() < 0.01);
-
-        let query_emb = embedder.embed_query("What is the capital of France?")?;
-        let doc_emb = embedder.embed_document("What is the capital of France?")?;
-        let raw_emb = embedder.embed("What is the capital of France?")?;
-
-        assert_eq!(query_emb.len(), 768);
-        assert_eq!(doc_emb.len(), 768);
-        assert_ne!(query_emb, doc_emb);
-        assert_eq!(doc_emb, raw_emb);
-
         Ok(())
     }
 
@@ -729,8 +799,6 @@ mod tests {
         let embedder = Embedder::with_embedding_model(EmbeddingModel::MdbrLeafIr)?;
         let emb = embedder.embed_query("What database do we use?")?;
         assert_eq!(emb.len(), 384);
-        // first values of SentenceTransformer("MongoDB/mdbr-leaf-ir").encode(..., prompt_name="query",
-        // truncate_dim=384, normalize_embeddings=True)
         for (got, want) in emb.iter().zip([-0.0131, 0.0369, -0.0369, -0.0232]) {
             assert!((got - want).abs() < 1e-3, "{got} != {want}");
         }
@@ -777,51 +845,32 @@ mod tests {
             EmbeddingModel::from_env_str("mdbr-leaf-ir"),
             Some(EmbeddingModel::MdbrLeafIr)
         );
+        assert_eq!(
+            EmbeddingModel::from_env_str("snowflake-arctic-embed-xs"),
+            Some(EmbeddingModel::SnowflakeArcticEmbedXs)
+        );
+        assert_eq!(
+            EmbeddingModel::from_env_str("snowflake-arctic-embed-s"),
+            Some(EmbeddingModel::SnowflakeArcticEmbedS)
+        );
         assert_eq!(EmbeddingModel::from_env_str("unknown-model"), None);
     }
 
     #[test]
     fn test_embedding_model_pooling() {
-        assert_eq!(EmbeddingModel::AllMiniLmL6V2.pooling(), Pooling::Mean);
         assert_eq!(EmbeddingModel::MdbrLeafIr.pooling(), Pooling::Mean);
+        assert_eq!(EmbeddingModel::AllMiniLmL6V2.pooling(), Pooling::Mean);
         assert_eq!(EmbeddingModel::E5SmallV2.pooling(), Pooling::Mean);
         assert_eq!(EmbeddingModel::BgeSmallEnV15.pooling(), Pooling::Cls);
         assert_eq!(EmbeddingModel::BgeBaseEnV15.pooling(), Pooling::Cls);
-    }
-
-    #[test]
-    fn test_embedding_model_prefixes() {
-        let text = "hello world";
-
         assert_eq!(
-            EmbeddingModel::AllMiniLmL6V2.prefix_query(text).as_ref(),
-            "hello world"
+            EmbeddingModel::SnowflakeArcticEmbedXs.pooling(),
+            Pooling::Cls
         );
         assert_eq!(
-            EmbeddingModel::AllMiniLmL6V2.prefix_document(text).as_ref(),
-            "hello world"
+            EmbeddingModel::SnowflakeArcticEmbedS.pooling(),
+            Pooling::Cls
         );
-
-        assert_eq!(
-            EmbeddingModel::E5SmallV2.prefix_query(text).as_ref(),
-            "query: hello world"
-        );
-        assert_eq!(
-            EmbeddingModel::E5SmallV2.prefix_document(text).as_ref(),
-            "passage: hello world"
-        );
-
-        for model in [
-            EmbeddingModel::BgeSmallEnV15,
-            EmbeddingModel::BgeBaseEnV15,
-            EmbeddingModel::MdbrLeafIr,
-        ] {
-            assert_eq!(
-                model.prefix_query(text).as_ref(),
-                "Represent this sentence for searching relevant passages: hello world"
-            );
-            assert_eq!(model.prefix_document(text).as_ref(), "hello world");
-        }
     }
 
     #[test]

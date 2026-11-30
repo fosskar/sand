@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::JoinHandle;
 
 use chrono::{TimeZone, Utc};
@@ -55,7 +55,7 @@ enum ExportRecord {
 }
 
 enum BgJob {
-    Consolidate,
+    Consolidate(Option<String>),
     CoAccess(Vec<String>),
     CleanupQueue,
 }
@@ -68,15 +68,15 @@ struct BackgroundWorker {
 }
 
 impl BackgroundWorker {
-    fn spawn(db_path: PathBuf, project_id: Option<String>) -> Self {
+    fn spawn(db_path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel::<BgJob>();
         let handle = std::thread::Builder::new()
             .name("sand-bg".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     match job {
-                        BgJob::Consolidate => {
-                            if let Err(e) = run_consolidation_batch(&db_path, project_id.clone()) {
+                        BgJob::Consolidate(project_id) => {
+                            if let Err(e) = run_consolidation_batch(&db_path, project_id) {
                                 tracing::warn!("background consolidation failed: {}", e);
                             }
                         }
@@ -137,10 +137,11 @@ impl Drop for BackgroundWorker {
 /// Local backend operating on a single SQLite file (`sand.db`).
 pub struct LocalBackend {
     db_path: PathBuf,
-    project_id: Option<String>,
+    project_id: RwLock<Option<String>>,
     /// Persistent DB handle (keeps the in-memory vector cache warm across MCP calls).
     db: Mutex<Option<Database>>,
-    /// Loaded lazily on first `store`, `recall`, or `import` so `stats`/`list`/`forget`/`export`
+    /// Loaded lazily on first `store`, `recall`, or `import` (auto-matching the DB's recorded
+    /// `embedding_model` when `SAND_EMBEDDING_MODEL` is unset) so `stats`/`list`/`forget`/`export`
     /// never pay model load time.
     embedder: OnceLock<Arc<Embedder>>,
     background: Option<BackgroundWorker>,
@@ -151,7 +152,7 @@ impl LocalBackend {
     pub fn new(db_path: PathBuf, project_id: Option<String>) -> Self {
         Self {
             db_path,
-            project_id,
+            project_id: RwLock::new(project_id),
             db: Mutex::new(None),
             embedder: OnceLock::new(),
             background: None,
@@ -160,13 +161,8 @@ impl LocalBackend {
 
     /// Pre-supply `embedder` and start the background maintenance worker thread (MCP server mode).
     pub fn with_background_work(self, embedder: Arc<Embedder>) -> Self {
-        let resolved_db_path =
-            if self.db_path.is_dir() && !self.db_path.join("items.lance").exists() {
-                self.db_path.join("sand.db")
-            } else {
-                self.db_path.clone()
-            };
-        let worker = BackgroundWorker::spawn(resolved_db_path, self.project_id.clone());
+        let resolved_db_path = self.resolved_db_file();
+        let worker = BackgroundWorker::spawn(resolved_db_path);
         Self {
             embedder: OnceLock::from(embedder),
             background: Some(worker),
@@ -174,11 +170,39 @@ impl LocalBackend {
         }
     }
 
+    fn resolved_db_file(&self) -> PathBuf {
+        if self.db_path.is_dir() && !self.db_path.join("items.lance").exists() {
+            self.db_path.join("sand.db")
+        } else {
+            self.db_path.clone()
+        }
+    }
+
+    fn current_project_id(&self) -> Option<String> {
+        self.project_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Load the embedder, automatically matching the model recorded in an existing `sand.db`
+    /// when `SAND_EMBEDDING_MODEL` is unset.
     fn embedder(&self) -> Result<Arc<Embedder>, BackendError> {
         if let Some(embedder) = self.embedder.get() {
             return Ok(embedder.clone());
         }
-        let embedder = Arc::new(Embedder::new().map_err(failed("Failed to load embedder"))?);
+        let recorded_model = if self.resolved_db_file().exists() {
+            self.with_db(|db| {
+                db.recorded_model()
+                    .map_err(failed("Failed to read database model metadata"))
+            })?
+        } else {
+            None
+        };
+        let embedder = Arc::new(
+            Embedder::for_database(recorded_model.as_deref())
+                .map_err(failed("Failed to load embedder"))?,
+        );
         Ok(self.embedder.get_or_init(|| embedder).clone())
     }
 
@@ -186,33 +210,87 @@ impl LocalBackend {
         &self,
         f: impl FnOnce(&mut Database) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
+        let current_pid = self.current_project_id();
         let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            let db = Database::open(&self.db_path, self.project_id.clone())
+            let db = Database::open(&self.db_path, current_pid)
                 .map_err(failed("Failed to open database"))?;
             *guard = Some(db);
+        } else if let Some(db) = guard.as_mut()
+            && db.project_id() != current_pid.as_deref()
+        {
+            db.set_project_id(current_pid);
         }
         f(guard.as_mut().unwrap())
     }
 
-    fn open_graph(&self, db_file: &std::path::Path) -> Result<GraphStore, BackendError> {
+    fn open_graph(&self, db_file: &Path) -> Result<GraphStore, BackendError> {
         GraphStore::open(db_file).map_err(failed("Failed to open graph store"))
     }
 }
 
 impl Backend for LocalBackend {
-    fn project_id(&self) -> Option<&str> {
-        self.project_id.as_deref()
+    fn project_id(&self) -> Option<String> {
+        self.current_project_id()
+    }
+
+    fn set_workspace_root(&self, root_dir: Option<&Path>) {
+        let Some(dir) = root_dir else {
+            *self.project_id.write().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Ok(mut guard) = self.db.lock()
+                && let Some(db) = guard.as_mut()
+            {
+                db.set_project_id(None);
+            }
+            tracing::info!("Workspace root cleared (global context)");
+            return;
+        };
+
+        let db_file = self.resolved_db_file();
+        let project = match crate::resolve_project(dir, &db_file) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("Failed to resolve workspace root {:?}: {}", dir, e);
+                return;
+            }
+        };
+
+        if let Some(ref old_id) = project.migrate_from
+            && db_file.exists()
+        {
+            tracing::info!("Migrating project ID: {} -> {}", old_id, project.id);
+            match self.migrate_project(old_id, &project.id) {
+                Ok(()) => {
+                    if let Err(e) = crate::finish_project_migration(&db_file, old_id, &project.id) {
+                        tracing::warn!("Failed to clear migration marker: {}", e);
+                    }
+                }
+                Err(e) => tracing::warn!("Project migration deferred due to error: {}", e),
+            }
+        }
+
+        let new_pid = project.id.clone();
+        *self.project_id.write().unwrap_or_else(|e| e.into_inner()) = Some(new_pid.clone());
+        if let Ok(mut guard) = self.db.lock()
+            && let Some(db) = guard.as_mut()
+        {
+            db.set_project_id(Some(new_pid));
+        }
+        tracing::info!(
+            "Workspace root updated: {:?} (project {})",
+            project.root,
+            project.id
+        );
     }
 
     fn store(&self, request: StoreRequest) -> Result<Stored, BackendError> {
         let embedder = self.embedder()?;
+        let current_pid = self.current_project_id();
 
         let (stored, had_conflicts, db_file) = self.with_db(|db| {
             let db_file = db.path().to_path_buf();
             let graph = self.open_graph(&db_file)?;
 
-            // Access control: check project ownership of `replace_id` BEFORE storing the new item.
             let valid_replace_target = if let Some(ref old_id) = request.replace_id {
                 if !is_valid_id(old_id) {
                     tracing::warn!("replace_id is not a valid ID: {}", old_id);
@@ -223,7 +301,7 @@ impl Backend for LocalBackend {
                         .map_err(failed("Failed to look up item"))?
                     {
                         Some(existing) => {
-                            if let Some(ref current_pid) = self.project_id
+                            if let Some(ref current_pid) = current_pid
                                 && let Some(ref item_pid) = existing.project_id
                                 && item_pid != current_pid
                             {
@@ -251,7 +329,7 @@ impl Backend for LocalBackend {
             }
 
             if request.scope == StoreScope::Project
-                && let Some(ref project_id) = self.project_id
+                && let Some(ref project_id) = current_pid
             {
                 item = item.with_project_id(project_id);
             }
@@ -262,7 +340,6 @@ impl Backend for LocalBackend {
                 .map_err(failed("Failed to store item"))?;
             let new_id = store_result.id.clone();
 
-            // Record the item's actual scope (`None` for global, `Some(pid)` for project)
             let now = chrono::Utc::now().timestamp();
             if let Err(e) = graph.add_node(&new_id, item_project_id.as_deref(), now) {
                 tracing::warn!("graph add_node failed: {}", e);
@@ -308,9 +385,11 @@ impl Backend for LocalBackend {
         })?;
 
         match &self.background {
-            Some(worker) if had_conflicts => worker.send(BgJob::Consolidate),
+            Some(worker) if had_conflicts => {
+                worker.send(BgJob::Consolidate(current_pid));
+            }
             None if had_conflicts => {
-                if let Err(e) = run_consolidation_batch(&db_file, self.project_id.clone()) {
+                if let Err(e) = run_consolidation_batch(&db_file, current_pid) {
                     tracing::warn!("consolidation after store failed: {}", e);
                 }
             }
@@ -322,6 +401,7 @@ impl Backend for LocalBackend {
 
     fn recall(&self, query: &str, limit: usize) -> Result<Recalled, BackendError> {
         let embedder = self.embedder()?;
+        let current_pid = self.current_project_id();
 
         let (result, related_ids) = self.with_db(|db| {
             let graph = self.open_graph(db.path())?;
@@ -344,7 +424,7 @@ impl Backend for LocalBackend {
         if !result.results.is_empty()
             && let Some(worker) = &self.background
         {
-            worker.send(BgJob::Consolidate);
+            worker.send(BgJob::Consolidate(current_pid));
             let ids = result.results.iter().map(|r| r.id.clone()).collect();
             worker.send(BgJob::CoAccess(ids));
 
@@ -368,10 +448,11 @@ impl Backend for LocalBackend {
     }
 
     fn forget(&self, id: &str) -> Result<(), BackendError> {
+        let current_pid = self.current_project_id();
         self.with_db(|db| {
             let graph = self.open_graph(db.path())?;
 
-            if let Some(ref current_pid) = self.project_id {
+            if let Some(ref current_pid) = current_pid {
                 match db.get_item(id).map_err(failed("Failed to look up item"))? {
                     Some(item) => {
                         if let Some(ref item_pid) = item.project_id
@@ -408,7 +489,6 @@ impl Backend for LocalBackend {
             let db_file = db.path().to_path_buf();
             let graph = self.open_graph(&db_file)?;
 
-            // Export items oldest-first so re-importing preserves chronological order
             let mut items = db
                 .list_items(None, ListScope::All)
                 .map_err(failed("Failed to read items for export"))?;
@@ -749,6 +829,7 @@ pub(crate) fn truncate(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedder::EmbeddingModel;
 
     #[test]
     fn test_truncate_small_max_len_and_unicode() {
@@ -768,7 +849,6 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = tmp.path().join("sand.db");
 
-        // Seed directly via Database without loading Candle
         {
             let mut db = Database::open(&db_path, Some("proj-a".into())).unwrap();
             let mut item = Item::new("project a secret").with_project_id("proj-a");
@@ -781,25 +861,102 @@ mod tests {
                 .unwrap();
         }
 
-        // Backend opened for proj-b with invalid SAND_EMBEDDING_MODEL would fail if it touched Embedder
         let backend_b = LocalBackend::new(db_path.clone(), Some("proj-b".into()));
         assert_eq!(backend_b.stats().unwrap().item_count, 1);
         let all = backend_b.list(10, ListScope::All).unwrap();
         assert_eq!(all.len(), 1);
 
-        // Cross-project forget is rejected
         let err = backend_b.forget(&all[0].id).unwrap_err();
         assert!(matches!(err, BackendError::OtherProject(_)));
 
-        // Export works without loading Embedder
         let mut buf = Vec::new();
         let exp = backend_b.export(&mut buf).unwrap();
         assert_eq!(exp.items, 1);
 
-        // Same-project forget succeeds
         let backend_a = LocalBackend::new(db_path, Some("proj-a".into()));
         backend_a.forget(&all[0].id).unwrap();
         assert_eq!(backend_a.stats().unwrap().item_count, 0);
+    }
+
+    #[test]
+    fn test_set_workspace_root_switches_project_dynamically() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("sand.db");
+        let dir_a = tmp.path().join("ws_a");
+        let dir_b = tmp.path().join("ws_b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+
+        let backend = LocalBackend::new(db_path, None);
+        assert!(backend.project_id().is_none());
+
+        backend.set_workspace_root(Some(&dir_a));
+        let pid_a = backend.project_id().unwrap();
+
+        backend.set_workspace_root(Some(&dir_b));
+        let pid_b = backend.project_id().unwrap();
+        assert_ne!(pid_a, pid_b);
+
+        backend.set_workspace_root(None);
+        assert!(backend.project_id().is_none());
+    }
+
+    #[test]
+    #[ignore] // requires model download
+    fn test_existing_minilm_db_keeps_using_minilm_when_default_is_mdbr() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let minilm_path = tmp.path().join("legacy_1_0.db");
+        let fresh_path = tmp.path().join("fresh_1_1.db");
+
+        // Simulate a sand 1.0.0 database created with all-MiniLM-L6-v2
+        {
+            let minilm = Embedder::with_embedding_model(EmbeddingModel::AllMiniLmL6V2).unwrap();
+            let mut db = Database::open(&minilm_path, None).unwrap();
+            db.store_item(Item::new("PostgreSQL runs on port 5432"), &minilm)
+                .unwrap();
+        }
+
+        // Opening with LocalBackend (no SAND_EMBEDDING_MODEL set) must auto-select all-MiniLM-L6-v2!
+        let legacy_backend = LocalBackend::new(minilm_path.clone(), None);
+        let recalled = legacy_backend
+            .recall("which port is Postgres on", 5)
+            .unwrap();
+        assert_eq!(recalled.result.results.len(), 1);
+        legacy_backend
+            .store(StoreRequest {
+                content: "Redis runs on port 6379".into(),
+                scope: StoreScope::Global,
+                replace_id: None,
+                created_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            Database::open(&minilm_path, None)
+                .unwrap()
+                .recorded_model()
+                .unwrap()
+                .as_deref(),
+            Some("all-MiniLM-L6-v2")
+        );
+
+        // Meanwhile a brand-new database automatically uses the new default (mdbr-leaf-ir)!
+        let fresh_backend = LocalBackend::new(fresh_path.clone(), None);
+        fresh_backend
+            .store(StoreRequest {
+                content: "New database defaults to mdbr-leaf-ir".into(),
+                scope: StoreScope::Global,
+                replace_id: None,
+                created_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            Database::open(&fresh_path, None)
+                .unwrap()
+                .recorded_model()
+                .unwrap()
+                .as_deref(),
+            Some("mdbr-leaf-ir")
+        );
     }
 
     #[test]
@@ -863,7 +1020,6 @@ mod tests {
         assert_eq!(imp_stats.items_imported, 2);
         assert_eq!(imp_stats.items_skipped, 0);
 
-        // Re-importing the same JSONL is idempotent
         let imp_again = dst.import(&mut std::io::Cursor::new(&exported)).unwrap();
         assert_eq!(imp_again.items_imported, 0);
         assert_eq!(imp_again.items_skipped, 2);

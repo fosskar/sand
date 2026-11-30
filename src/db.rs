@@ -32,8 +32,10 @@ const MAX_CHUNKS_PER_ITEM: usize = 200;
 const EMBEDDING_BATCH_SIZE: usize = 32;
 
 /// Minimum cosine similarity for pure vector search candidates.
-/// FTS5 keyword hits are always unioned in regardless of vector rank.
-const DEFAULT_MIN_COSINE: f32 = 0.25;
+/// Asymmetric retrieval models (e.g. `mdbr-leaf-ir`, `snowflake-arctic`, `bge`) produce
+/// lower absolute cosines (~0.15-0.45) on true matches while keeping strong rank separation
+/// above unrelated items (~0.0), so only near-zero / negative noise is filtered out here.
+const DEFAULT_MIN_COSINE: f32 = 0.05;
 
 /// Maximum additive FTS5 BM25 boost applied to cosine similarity scores.
 const FTS_BOOST_MAX: f32 = 0.12;
@@ -157,6 +159,11 @@ impl Database {
     /// Current project ID context.
     pub fn project_id(&self) -> Option<&str> {
         self.project_id.as_deref()
+    }
+
+    /// Update the active project ID context (used by MCP `roots` workspace switching).
+    pub fn set_project_id(&mut self, project_id: Option<String>) {
+        self.project_id = project_id;
     }
 
     /// Read the embedding model name recorded in the `meta` table, if any.
@@ -402,14 +409,17 @@ impl Database {
             }
         }
 
-        // 2. FTS5 BM25 search on items — union FTS-only hits into candidate set
+        // 2. FTS5 BM25 search on items — union FTS-only hits into candidate set.
+        // Floor normalization denominator at 3.0 so weak single-term overlaps only get a
+        // small nudge instead of the full boost, while strong multi-term/rare-token matches
+        // get the full fts_boost_max.
         let fts_scores = self.fts_rank_items(query, (limit * 2).max(10));
         let max_item_bm25 = fts_scores
             .values()
             .copied()
             .reduce(f32::max)
-            .unwrap_or(1.0)
-            .max(f32::EPSILON);
+            .unwrap_or(3.0)
+            .max(3.0);
 
         if let Some(cache) = &self.cache
             && cache.dim == query_embedding.len()
@@ -483,8 +493,8 @@ impl Database {
             .values()
             .copied()
             .reduce(f32::max)
-            .unwrap_or(1.0)
-            .max(f32::EPSILON);
+            .unwrap_or(3.0)
+            .max(3.0);
 
         if let Some(cache) = &self.cache
             && cache.dim == query_embedding.len()
@@ -1141,22 +1151,36 @@ pub(crate) fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// Common English stopwords excluded from FTS5 `OR` queries so natural-language
+/// questions don't boost unrelated notes that happen to share words like "in" or "with".
+const FTS_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "had",
+    "has", "have", "how", "if", "in", "into", "is", "it", "its", "not", "of", "on", "or", "our",
+    "should", "so", "that", "the", "their", "then", "there", "these", "they", "this", "to", "was",
+    "we", "were", "what", "when", "where", "which", "who", "why", "will", "with",
+];
+
+fn is_fts_stopword(token: &str) -> bool {
+    FTS_STOPWORDS.binary_search(&token).is_ok()
+}
+
 /// Convert an arbitrary user query string into a safe FTS5 `OR` query.
 ///
 /// Extracts alphanumeric/underscore tokens (keeping identifiers like `foo_bar`),
+/// strips common English stopwords (unless every token in the query is a stopword),
 /// quotes each token so FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`) and punctuation
 /// never cause syntax errors, and caps at 32 unique tokens.
 fn build_fts5_query(query: &str) -> Option<String> {
-    let mut terms: Vec<String> = Vec::new();
+    let mut all_terms: Vec<String> = Vec::new();
     let mut current = String::new();
 
     for ch in query.chars() {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch);
         } else if !current.is_empty() {
-            if !terms.contains(&current) {
-                terms.push(std::mem::take(&mut current));
-                if terms.len() >= 32 {
+            if !all_terms.contains(&current) {
+                all_terms.push(std::mem::take(&mut current));
+                if all_terms.len() >= 48 {
                     break;
                 }
             } else {
@@ -1164,15 +1188,31 @@ fn build_fts5_query(query: &str) -> Option<String> {
             }
         }
     }
-    if !current.is_empty() && terms.len() < 32 && !terms.contains(&current) {
-        terms.push(current);
+    if !current.is_empty() && all_terms.len() < 48 && !all_terms.contains(&current) {
+        all_terms.push(current);
     }
 
-    if terms.is_empty() {
+    if all_terms.is_empty() {
         return None;
     }
 
-    let quoted: Vec<String> = terms.into_iter().map(|t| format!("\"{t}\"")).collect();
+    let filtered: Vec<String> = all_terms
+        .iter()
+        .filter(|t| {
+            let lower = t.to_ascii_lowercase();
+            !is_fts_stopword(&lower)
+        })
+        .take(32)
+        .cloned()
+        .collect();
+
+    let chosen = if filtered.is_empty() {
+        all_terms.into_iter().take(32).collect()
+    } else {
+        filtered
+    };
+
+    let quoted: Vec<String> = chosen.into_iter().map(|t| format!("\"{t}\"")).collect();
     Some(quoted.join(" OR "))
 }
 
@@ -1295,10 +1335,18 @@ mod tests {
     }
 
     #[test]
-    fn test_build_fts5_query_sanitizes_operators_and_punctuation() {
+    fn test_build_fts5_query_sanitizes_operators_and_strips_stopwords() {
         assert_eq!(
             build_fts5_query("error: ECONNRESET in /api/v2/auth (NOT retry)"),
-            Some("\"error\" OR \"ECONNRESET\" OR \"in\" OR \"api\" OR \"v2\" OR \"auth\" OR \"NOT\" OR \"retry\"".to_string())
+            Some(
+                "\"error\" OR \"ECONNRESET\" OR \"api\" OR \"v2\" OR \"auth\" OR \"retry\""
+                    .to_string()
+            )
+        );
+        // Query consisting solely of stopwords keeps them rather than returning empty
+        assert_eq!(
+            build_fts5_query("to be or not"),
+            Some("\"to\" OR \"be\" OR \"or\" OR \"not\"".to_string())
         );
         assert_eq!(build_fts5_query("!!! --- ???"), None);
     }

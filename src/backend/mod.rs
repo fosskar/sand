@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use crate::db::DatabaseStats;
 use crate::item::{ConflictInfo, Item};
@@ -16,8 +17,11 @@ pub use local::{
 
 /// A memory store as seen from one project, or from no project (global context).
 pub trait Backend {
-    /// Project the operations act for; `None` is the global context.
-    fn project_id(&self) -> Option<&str>;
+    /// Project the operations currently act for; `None` is the global context.
+    fn project_id(&self) -> Option<String>;
+
+    /// Dynamically switch the active workspace root directory (used by MCP `roots`).
+    fn set_workspace_root(&self, root_dir: Option<&Path>);
 
     /// Store content, then merge or link near-duplicates queued for consolidation.
     fn store(&self, request: StoreRequest) -> Result<Stored, BackendError>;
