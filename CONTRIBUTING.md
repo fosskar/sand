@@ -18,12 +18,12 @@ cargo build
 # Build
 cargo build
 
-# Run tests
+# Run offline tests
 cargo test
 
 # Run all tests, including the ones that need the model or git;
-# point both variables at a throwaway store, never at your real one
-SAND_DB=/tmp/sand-test/data SEDIMENT_DB=/tmp/sand-test/data cargo test -- --include-ignored
+# point SAND_DB at a throwaway file, never at your real store
+SAND_DB=/tmp/sand-test.db cargo test -- --include-ignored
 
 # Lint, with and without the bench feature
 cargo clippy --all-targets -- -D warnings
@@ -46,7 +46,7 @@ cargo bench
 ## Architecture
 
 See [AGENTS.md](./AGENTS.md) for a detailed architecture overview including:
-- Two-database hybrid design (LanceDB + SQLite)
+- Single-file SQLite design (vectors, FTS5, graph, consolidation queue, project IDs)
 - MCP server structure
 - Data flow and key design decisions
 

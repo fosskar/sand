@@ -7,7 +7,7 @@ use serde_json::Value;
 fn sand(project: &Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_sand"))
         .current_dir(project)
-        .env("SAND_DB", project.parent().unwrap().join("data"))
+        .env("SAND_DB", project.parent().unwrap().join("sand.db"))
         .arg("--json")
         .args(args)
         .output()
@@ -82,7 +82,6 @@ fn test_cli_store_global_scope_is_global() {
     assert!(list(&project_a, "project").is_empty());
     assert_eq!(list(&project_a, "all").len(), 1);
 
-    // another project sees the item as global: no cross-project flag, may forget it
     let recall = sand(
         &project_b,
         &["recall", "the user prefers tabs over spaces, width 4"],

@@ -1,16 +1,16 @@
-//! Memory consolidation: auto-merging duplicates and linking related items.
+//! Memory consolidation: auto-merging exact duplicates and linking related items.
 //!
-//! The MCP server runs it as a background task after store and recall; the CLI runs one
-//! batch after a store that queued candidates.
-//! It processes items from a queue populated during store (conflict detection).
+//! The MCP server runs consolidation on a background worker thread after store and
+//! recall; the CLI runs one batch synchronously after a store that queued candidates.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use rusqlite::{Connection, params};
 use tracing::{debug, info, warn};
 
+use crate::db::dot_product;
 use crate::error::{Result, SandError};
+use crate::graph::GraphStore;
 
 /// A pending consolidation candidate.
 #[derive(Debug, Clone)]
@@ -20,13 +20,13 @@ pub struct ConsolidationCandidate {
     pub similarity: f64,
 }
 
-/// Manages the consolidation queue in SQLite.
+/// Manages the consolidation queue in SQLite (`sand.db`).
 pub struct ConsolidationQueue {
     conn: Connection,
 }
 
 impl ConsolidationQueue {
-    /// Open or create the consolidation queue in `access.db`, next to the graph store.
+    /// Open or create the `consolidation_queue` table in the SQLite database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| {
             SandError::Database(format!("Failed to open consolidation database: {}", e))
@@ -56,21 +56,19 @@ impl ConsolidationQueue {
     /// Enqueue a consolidation candidate (ignores duplicates).
     pub fn enqueue(&self, item_id_a: &str, item_id_b: &str, similarity: f64) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
-
-        // Ensure consistent ordering (smaller ID first)
         let (a, b) = if item_id_a < item_id_b {
             (item_id_a, item_id_b)
         } else {
             (item_id_b, item_id_a)
         };
 
-        self.conn.execute(
-            "INSERT OR IGNORE INTO consolidation_queue (item_id_a, item_id_b, similarity, status, created_at)
-             VALUES (?1, ?2, ?3, 'pending', ?4)",
-            params![a, b, similarity, now],
-        ).map_err(|e| {
-            SandError::Database(format!("Failed to enqueue consolidation: {}", e))
-        })?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO consolidation_queue (item_id_a, item_id_b, similarity, status, created_at)
+                 VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![a, b, similarity, now],
+            )
+            .map_err(|e| SandError::Database(format!("Failed to enqueue consolidation: {}", e)))?;
 
         debug!(
             "Enqueued consolidation: {} <-> {} (similarity: {:.2})",
@@ -79,15 +77,15 @@ impl ConsolidationQueue {
         Ok(())
     }
 
-    /// Fetch up to `limit` pending candidates.
+    /// Fetch up to `limit` pending candidates, highest similarity first.
     pub fn fetch_pending(&self, limit: usize) -> Result<Vec<ConsolidationCandidate>> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT item_id_a, item_id_b, similarity FROM consolidation_queue
-             WHERE status = 'pending'
-             ORDER BY similarity DESC
-             LIMIT ?1",
+                 WHERE status = 'pending'
+                 ORDER BY similarity DESC
+                 LIMIT ?1",
             )
             .map_err(|e| SandError::Database(format!("Failed to prepare fetch: {}", e)))?;
 
@@ -103,20 +101,21 @@ impl ConsolidationQueue {
 
         let mut candidates = Vec::new();
         for row in rows {
-            let candidate =
-                row.map_err(|e| SandError::Database(format!("Failed to read candidate: {}", e)))?;
-            candidates.push(candidate);
+            candidates.push(
+                row.map_err(|e| SandError::Database(format!("Failed to read candidate: {}", e)))?,
+            );
         }
 
         Ok(candidates)
     }
 
-    /// Delete old entries to prevent unbounded growth:
-    /// - Processed (non-pending) entries older than 7 days
-    /// - Pending entries older than 30 days (likely stuck or referencing deleted items)
+    /// Delete old entries to prevent unbounded queue growth:
+    /// - Processed entries older than 7 days
+    /// - Pending entries older than 30 days
     pub fn cleanup_processed(&self) -> Result<()> {
-        let processed_cutoff = chrono::Utc::now().timestamp() - 7 * 86400;
-        let pending_cutoff = chrono::Utc::now().timestamp() - 30 * 86400;
+        let now = chrono::Utc::now().timestamp();
+        let processed_cutoff = now - 7 * 86400;
+        let pending_cutoff = now - 30 * 86400;
         self.conn
             .execute(
                 "DELETE FROM consolidation_queue WHERE
@@ -130,7 +129,7 @@ impl ConsolidationQueue {
         Ok(())
     }
 
-    /// Mark a candidate as processed with the given status ("merged" or "linked").
+    /// Mark a candidate as processed (`"merged"`, `"linked"`, or `"skipped"`).
     pub fn mark_processed(&self, item_id_a: &str, item_id_b: &str, status: &str) -> Result<()> {
         let (a, b) = if item_id_a < item_id_b {
             (item_id_a, item_id_b)
@@ -138,76 +137,36 @@ impl ConsolidationQueue {
             (item_id_b, item_id_a)
         };
 
-        self.conn.execute(
-            "UPDATE consolidation_queue SET status = ?1 WHERE item_id_a = ?2 AND item_id_b = ?3",
-            params![status, a, b],
-        ).map_err(|e| {
-            SandError::Database(format!("Failed to mark processed: {}", e))
-        })?;
+        self.conn
+            .execute(
+                "UPDATE consolidation_queue SET status = ?1 WHERE item_id_a = ?2 AND item_id_b = ?3",
+                params![status, a, b],
+            )
+            .map_err(|e| SandError::Database(format!("Failed to mark processed: {}", e)))?;
 
         Ok(())
     }
 }
 
-/// Spawn a background consolidation task.
-/// Returns immediately. Uses a semaphore to ensure only one runs at a time.
-pub fn spawn_consolidation(
-    db_path: Arc<std::path::PathBuf>,
-    access_db_path: Arc<std::path::PathBuf>,
-    project_id: Option<String>,
-    embedder: Arc<crate::Embedder>,
-    semaphore: Arc<tokio::sync::Semaphore>,
-) {
-    tokio::spawn(async move {
-        // Try to acquire the semaphore (non-blocking).
-        // Using try_acquire_owned so the permit is dropped automatically
-        // even if the task panics (no manual drop needed).
-        let _permit = match semaphore.try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                debug!("Consolidation already running, skipping");
-                return;
-            }
-        };
-
-        if let Err(e) =
-            run_consolidation_batch(&db_path, &access_db_path, project_id, embedder).await
-        {
-            warn!("Consolidation error: {}", e);
-        }
-        // _permit is dropped here automatically, or on panic
-    });
-}
-
-/// Process up to 5 pending consolidation candidates.
-pub async fn run_consolidation_batch(
-    db_path: &Path,
-    access_db_path: &Path,
-    project_id: Option<String>,
-    embedder: Arc<crate::Embedder>,
-) -> Result<()> {
-    let queue = ConsolidationQueue::open(access_db_path)?;
+/// Process up to 5 pending consolidation candidates synchronously.
+pub fn run_consolidation_batch(db_path: &Path, project_id: Option<String>) -> Result<()> {
+    let queue = ConsolidationQueue::open(db_path)?;
     let candidates = queue.fetch_pending(5)?;
-
     if candidates.is_empty() {
         return Ok(());
     }
 
     info!("Processing {} consolidation candidates", candidates.len());
-
-    // Open fresh DB and graph connections
-    let mut db = crate::Database::open_with_embedder(db_path, project_id, embedder)
-        .await
-        .map_err(|e| SandError::Database(format!("Consolidation DB open failed: {}", e)))?;
+    let mut db = crate::Database::open(db_path, project_id)?;
+    let graph = GraphStore::open(db_path)?;
 
     for candidate in &candidates {
-        let result = process_candidate(&mut db, access_db_path, candidate).await;
-        match result {
+        match process_candidate(&mut db, &graph, candidate) {
             Ok(status) => {
                 if let Err(e) =
-                    queue.mark_processed(&candidate.item_id_a, &candidate.item_id_b, &status)
+                    queue.mark_processed(&candidate.item_id_a, &candidate.item_id_b, status)
                 {
-                    tracing::warn!("mark_processed failed: {}", e);
+                    warn!("mark_processed failed: {}", e);
                 }
                 info!(
                     "Consolidated {} <-> {}: {} (similarity: {:.2})",
@@ -226,134 +185,76 @@ pub async fn run_consolidation_batch(
     Ok(())
 }
 
+fn normalize_text(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// Process a single consolidation candidate.
-/// Returns the status string ("merged" or "linked").
-async fn process_candidate(
+/// Returns `"merged"`, `"linked"`, or `"skipped"`.
+fn process_candidate(
     db: &mut crate::Database,
-    graph_db_path: &Path,
+    graph: &GraphStore,
     candidate: &ConsolidationCandidate,
-) -> Result<String> {
-    let graph = crate::graph::GraphStore::open(graph_db_path)?;
+) -> Result<&'static str> {
+    let item_a = db.get_item(&candidate.item_id_a)?;
+    let item_b = db.get_item(&candidate.item_id_b)?;
 
-    // Fetch items once and reuse for both the edge strength and merge/link.
-    let item_a = db.get_item(&candidate.item_id_a).await?;
-    let item_b = db.get_item(&candidate.item_id_b).await?;
-
-    // edge strength: similarity of the stored embeddings, else the score from the queue
-    let fresh_similarity = match (item_a.as_ref(), item_b.as_ref()) {
-        (Some(a), Some(b)) if !a.embedding.is_empty() && !b.embedding.is_empty() => {
-            // Cosine similarity (embeddings are L2-normalized, so dot product = cosine sim)
-            let dot: f32 = a
-                .embedding
-                .iter()
-                .zip(b.embedding.iter())
-                .map(|(x, y)| x * y)
-                .sum();
-            dot as f64
-        }
-        _ => candidate.similarity, // fallback to stored score if items missing/no embeddings
+    let (Some(a), Some(b)) = (item_a, item_b) else {
+        return Ok("skipped");
     };
 
-    // similar notes can state different facts, so only the same text is merged:
-    // compared trimmed, with whitespace runs collapsed to one space, and lowercased
-    let normalize = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    let same_text = match (item_a.as_ref(), item_b.as_ref()) {
-        (Some(a), Some(b)) => normalize(&a.content) == normalize(&b.content),
-        _ => false,
-    };
-
-    if same_text {
-        // Duplicate: the newer note absorbs the older one
-        match (item_a, item_b) {
-            (Some(a), Some(b)) => {
-                // Don't merge items from different projects
-                if a.project_id != b.project_id {
-                    if let Err(e) = graph.add_related_edge(
-                        &candidate.item_id_a,
-                        &candidate.item_id_b,
-                        fresh_similarity,
-                        "cross_project_similar",
-                    ) {
-                        tracing::warn!("add_related_edge failed: {}", e);
-                    }
-                    return Ok("linked".to_string());
-                }
-
-                let (keep, remove) = if a.created_at >= b.created_at {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-
-                // Transfer edges from old to new
-                if let Err(e) = graph.transfer_edges(&remove.id, &keep.id) {
-                    tracing::warn!("transfer_edges failed: {}", e);
-                }
-
-                // Create SUPERSEDES edge (preserves lineage).
-                // This MUST succeed before we delete — without it the removed
-                // item's lineage is lost.
-                if let Err(e) = graph.add_supersedes_edge(&keep.id, &remove.id) {
-                    tracing::warn!(
-                        "add_supersedes_edge failed, aborting merge to prevent data loss: {}",
-                        e
-                    );
-                    return Ok("linked".to_string());
-                }
-
-                // Archive a preview of the removed item's content (at most 500 chars)
-                // in a RELATED edge label.
-                let archive_preview = if remove.content.chars().count() > 500 {
-                    let cut = remove
-                        .content
-                        .char_indices()
-                        .nth(497)
-                        .map(|(i, _)| i)
-                        .unwrap_or(remove.content.len());
-                    format!("{}...", &remove.content[..cut])
-                } else {
-                    remove.content.clone()
-                };
-                if let Err(e) = graph.add_related_edge(
-                    &keep.id,
-                    &remove.id,
-                    fresh_similarity,
-                    &format!("merged_archive:{}", archive_preview),
-                ) {
-                    tracing::warn!("add_related_edge (archive) failed: {}", e);
-                }
-
-                // Delete the duplicate item (safe: supersedes edge preserves lineage)
-                if let Err(e) = db.delete_item(&remove.id).await {
-                    warn!("delete_item failed: {}", e);
-                }
-                if let Err(e) = graph.remove_node(&remove.id) {
-                    tracing::warn!("remove_node failed: {}", e);
-                }
-
-                Ok("merged".to_string())
-            }
-            _ => {
-                // One or both items missing, skip
-                Ok("linked".to_string())
-            }
-        }
+    let fresh_similarity = if !a.embedding.is_empty() && !b.embedding.is_empty() {
+        dot_product(&a.embedding, &b.embedding) as f64
     } else {
-        // Similar but distinct: create RELATED edge
-        if let Err(e) = graph.add_related_edge(
-            &candidate.item_id_a,
-            &candidate.item_id_b,
-            fresh_similarity,
-            "similar",
-        ) {
-            tracing::warn!("add_related_edge failed: {}", e);
+        candidate.similarity
+    };
+
+    // Only exact normalized-text duplicates in the same project are merged;
+    // similar notes with different text stay and get linked.
+    if normalize_text(&a.content) == normalize_text(&b.content) {
+        if a.project_id != b.project_id {
+            if let Err(e) =
+                graph.add_related_edge(&a.id, &b.id, fresh_similarity, "cross_project_similar")
+            {
+                warn!("add_related_edge failed: {}", e);
+            }
+            return Ok("linked");
         }
-        Ok("linked".to_string())
+
+        let (keep, remove) = if a.created_at >= b.created_at {
+            (a, b)
+        } else {
+            (b, a)
+        };
+
+        if let Err(e) = graph.transfer_edges(&remove.id, &keep.id) {
+            warn!("transfer_edges failed: {}", e);
+        }
+
+        if let Err(e) = graph.add_supersedes_edge(&keep.id, &remove.id) {
+            warn!(
+                "add_supersedes_edge failed, aborting merge to preserve lineage: {}",
+                e
+            );
+            return Ok("linked");
+        }
+
+        if let Err(e) = db.delete_item(&remove.id) {
+            warn!("delete_item failed: {}", e);
+        }
+        if let Err(e) = graph.remove_node(&remove.id) {
+            warn!("remove_node failed: {}", e);
+        }
+
+        Ok("merged")
+    } else {
+        if let Err(e) = graph.add_related_edge(&a.id, &b.id, fresh_similarity, "similar") {
+            warn!("add_related_edge failed: {}", e);
+        }
+        Ok("linked")
     }
 }
 
@@ -364,11 +265,9 @@ mod tests {
 
     #[test]
     fn test_cleanup_removes_old_pending_entries() {
-        // Fix #4: Pending entries older than 30 days should be cleaned up
         let tmp = NamedTempFile::new().unwrap();
         let queue = ConsolidationQueue::open(tmp.path()).unwrap();
 
-        // Insert a pending entry with a timestamp 31 days ago
         let old_ts = chrono::Utc::now().timestamp() - 31 * 86400;
         queue
             .conn
@@ -379,12 +278,9 @@ mod tests {
             )
             .unwrap();
 
-        // Insert a recent pending entry
         queue.enqueue("c", "d", 0.9).unwrap();
-
         queue.cleanup_processed().unwrap();
 
-        // Old pending entry should be removed, recent one should remain
         let remaining = queue.fetch_pending(10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].item_id_a, "c");

@@ -1,4 +1,4 @@
-//! Benchmark: Recall latency with/without graph features
+//! Benchmark: Recall latency with/without graph features on SQLite storage.
 //!
 //! Measures end-to-end recall latency at 3 DB sizes (100, 1K, 10K items)
 //! with graph features enabled vs disabled.
@@ -15,7 +15,7 @@ use sand::backend::{RecallConfig, recall_pipeline};
 use sand::db::Database;
 use sand::embedder::Embedder;
 use sand::graph::GraphStore;
-use sand::item::{Item, ItemFilters};
+use sand::item::Item;
 
 const SHORT_TEXTS: &[&str] = &[
     "User prefers dark mode for all editors",
@@ -33,12 +33,12 @@ const SHORT_TEXTS: &[&str] = &[
 const MARKDOWN_TEXTS: &[&str] = &[
     "# Architecture\n\nThe system uses a three-tier architecture:\n- **Frontend**: React SPA\n- **Backend**: Rust Actix-Web\n- **Database**: PostgreSQL with pgvector\n\nAll services communicate via gRPC.",
     "# Deployment Guide\n\n## Prerequisites\n- Docker 24+\n- kubectl configured\n- Helm 3.x\n\n## Steps\n1. Build images: `make docker-build`\n2. Push to registry: `make docker-push`\n3. Deploy: `helm upgrade --install app ./charts/app`",
-    "# API Reference\n\n## POST /api/items\nCreate a new item.\n\n### Request Body\n```json\n{\"content\": \"string\", \"tags\": [\"string\"]}\n```\n\n### Response\n- 201: Item created\n- 400: Invalid input",
+    "# API Reference\n\n## POST /api/items\nCreate a new item.\n\n### Request Body\n```json\n{\"content\": \"string\"}\n```\n\n### Response\n- 201: Item created\n- 400: Invalid input",
 ];
 
 const CODE_TEXTS: &[&str] = &[
     "fn calculate_score(similarity: f32, freshness: f32) -> f32 {\n    let base = similarity * 0.7 + freshness * 0.3;\n    base.clamp(0.0, 1.0)\n}",
-    "async fn handle_request(req: Request) -> Result<Response> {\n    let body = req.json::<CreateItem>().await?;\n    let item = db.store(body).await?;\n    Ok(Response::json(&item).status(201))\n}",
+    "fn handle_request(req: Request) -> Result<Response> {\n    let body = req.json::<CreateItem>()?;\n    let item = db.store(body)?;\n    Ok(Response::json(&item).status(201))\n}",
     "impl Iterator for ChunkIterator {\n    type Item = Chunk;\n    fn next(&mut self) -> Option<Self::Item> {\n        if self.pos >= self.content.len() { return None; }\n        let end = (self.pos + self.size).min(self.content.len());\n        let chunk = &self.content[self.pos..end];\n        self.pos = end;\n        Some(Chunk::new(chunk))\n    }\n}",
 ];
 
@@ -70,46 +70,33 @@ fn generate_content(index: usize) -> String {
     }
 }
 
-#[allow(dead_code)] // TempDir fields kept alive for RAII cleanup
+#[allow(dead_code)] // TempDir kept alive for RAII cleanup
 struct SeededDb {
-    db_dir: TempDir,
-    access_dir: TempDir,
+    dir: TempDir,
     db_path: PathBuf,
-    access_path: PathBuf,
     embedder: Arc<Embedder>,
 }
 
-async fn seed_database(n: usize, embedder: Arc<Embedder>) -> SeededDb {
-    let db_dir = TempDir::new().expect("create temp dir for lancedb");
-    let access_dir = TempDir::new().expect("create temp dir for access db");
+fn seed_database(n: usize, embedder: Arc<Embedder>) -> SeededDb {
+    let dir = TempDir::new().expect("create temp dir");
+    let db_path = dir.path().join("sand.db");
 
-    let db_path = db_dir.path().to_path_buf();
-    let access_path = access_dir.path().join("access.db");
-
-    let mut db =
-        Database::open_with_embedder(&db_path, Some("bench-project".into()), embedder.clone())
-            .await
-            .expect("open database");
-
-    let graph = GraphStore::open(&access_path).expect("open graph");
+    let mut db = Database::open(&db_path, Some("bench-project".into())).expect("open database");
+    let graph = GraphStore::open(&db_path).expect("open graph");
 
     let mut rng = StdRng::seed_from_u64(42);
-
-    // Collect item IDs for graph edge creation
     let mut item_ids: Vec<String> = Vec::with_capacity(n);
 
     for i in 0..n {
         let content = generate_content(i);
         let item = Item::new(&content).with_project_id("bench-project");
 
-        let result = db.store_item(item).await.expect("store item");
+        let result = db.store_item(item, &embedder).expect("store item");
         let id = result.id.clone();
 
-        // Create graph node
         let now = chrono::Utc::now().timestamp();
         let _ = graph.add_node(&id, Some("bench-project"), now);
 
-        // Add graph edges for ~30% of items
         if i > 0 && rand::RngExt::random_bool(&mut rng, 0.3) {
             let target_idx = rand::RngExt::random_range(&mut rng, 0..i);
             let _ = graph.add_related_edge(&id, &item_ids[target_idx], 0.8, "bench");
@@ -119,17 +106,14 @@ async fn seed_database(n: usize, embedder: Arc<Embedder>) -> SeededDb {
     }
 
     SeededDb {
-        db_dir,
-        access_dir,
+        dir,
         db_path,
-        access_path,
         embedder,
     }
 }
 
 fn recall_benchmarks(c: &mut Criterion) {
     let embedder = Arc::new(Embedder::new().expect("Failed to load embedder model"));
-    let rt = tokio::runtime::Runtime::new().unwrap();
 
     for &size in &[100usize, 1_000, 10_000] {
         let mut group = c.benchmark_group(format!("recall_{}", size));
@@ -137,82 +121,46 @@ fn recall_benchmarks(c: &mut Criterion) {
         group.warm_up_time(std::time::Duration::from_secs(3));
         group.measurement_time(std::time::Duration::from_secs(10));
 
-        let seeded = rt.block_on(seed_database(size, embedder.clone()));
+        let seeded = seed_database(size, embedder.clone());
 
-        // Benchmark: graph features OFF
         {
-            let db_path = seeded.db_path.clone();
-            let access_path = seeded.access_path.clone();
+            let mut db = Database::open(&seeded.db_path, Some("bench-project".into())).unwrap();
+            let graph = GraphStore::open(&seeded.db_path).unwrap();
             let emb = seeded.embedder.clone();
+            let config = RecallConfig {
+                enable_graph_backfill: false,
+                enable_graph_expansion: false,
+                enable_co_access: false,
+                enable_decay_scoring: false,
+            };
 
             group.bench_function(BenchmarkId::new("graph_off", size), |b| {
                 let mut query_idx = 0usize;
-                b.to_async(tokio::runtime::Runtime::new().unwrap())
-                    .iter(|| {
-                        let query = QUERIES[query_idx % QUERIES.len()];
-                        query_idx = query_idx.wrapping_add(1);
-                        let db_path = db_path.clone();
-                        let access_path = access_path.clone();
-                        let emb = emb.clone();
-                        async move {
-                            let mut db = Database::open_with_embedder(
-                                &db_path,
-                                Some("bench-project".into()),
-                                emb,
-                            )
-                            .await
-                            .unwrap();
-                            let graph = GraphStore::open(&access_path).unwrap();
-                            let config = RecallConfig {
-                                enable_graph_backfill: false,
-                                enable_graph_expansion: false,
-                                enable_co_access: false,
-                                enable_decay_scoring: false,
-                            };
-                            let filters = ItemFilters::new();
-                            let _ =
-                                recall_pipeline(&mut db, &graph, query, 5, filters, &config).await;
-                        }
-                    });
+                b.iter(|| {
+                    let query = QUERIES[query_idx % QUERIES.len()];
+                    query_idx = query_idx.wrapping_add(1);
+                    let _ = recall_pipeline(&mut db, &graph, &emb, query, 5, &config);
+                });
             });
         }
 
-        // Benchmark: graph features ON
         {
-            let db_path = seeded.db_path.clone();
-            let access_path = seeded.access_path.clone();
+            let mut db = Database::open(&seeded.db_path, Some("bench-project".into())).unwrap();
+            let graph = GraphStore::open(&seeded.db_path).unwrap();
             let emb = seeded.embedder.clone();
+            let config = RecallConfig::default();
 
             group.bench_function(BenchmarkId::new("graph_on", size), |b| {
                 let mut query_idx = 0usize;
-                b.to_async(tokio::runtime::Runtime::new().unwrap())
-                    .iter(|| {
-                        let query = QUERIES[query_idx % QUERIES.len()];
-                        query_idx = query_idx.wrapping_add(1);
-                        let db_path = db_path.clone();
-                        let access_path = access_path.clone();
-                        let emb = emb.clone();
-                        async move {
-                            let mut db = Database::open_with_embedder(
-                                &db_path,
-                                Some("bench-project".into()),
-                                emb,
-                            )
-                            .await
-                            .unwrap();
-                            let graph = GraphStore::open(&access_path).unwrap();
-                            let config = RecallConfig::default();
-                            let filters = ItemFilters::new();
-                            let _ =
-                                recall_pipeline(&mut db, &graph, query, 5, filters, &config).await;
-                        }
-                    });
+                b.iter(|| {
+                    let query = QUERIES[query_idx % QUERIES.len()];
+                    query_idx = query_idx.wrapping_add(1);
+                    let _ = recall_pipeline(&mut db, &graph, &emb, query, 5, &config);
+                });
             });
         }
 
         group.finish();
-
-        // Keep seeded alive until group is done
         drop(seeded);
     }
 }
