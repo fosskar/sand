@@ -22,8 +22,8 @@ Environment variables:
   SAND_DB              Override SQLite database path (default: ~/.sand/sand.db).
                        Useful for ephemeral/isolated storage:
                          SAND_DB=/tmp/task-xyz.db sand store \"...\"
-  SAND_EMBEDDING_MODEL Override embedding model (default: mdbr-leaf-ir for new DBs;
-                       existing DBs auto-select the model recorded in their metadata).
+  SAND_EMBEDDING_MODEL Override embedding model (default: mdbr-leaf-ir; changing models
+                       automatically re-embeds sand.db in place).
                        Options: mdbr-leaf-ir, all-MiniLM-L6-v2, snowflake-arctic-embed-xs,
                                 snowflake-arctic-embed-s, bge-small-en-v1.5, bge-base-en-v1.5,
                                 e5-small-v2
@@ -242,17 +242,7 @@ fn run_mcp_server(db_override: Option<PathBuf>) -> Result<()> {
     }
 
     tracing::info!("Loading embedder model...");
-    let recorded_model = if ctx.db_path.exists() {
-        crate::Database::open(&ctx.db_path, None)
-            .ok()
-            .and_then(|db| db.recorded_model().ok().flatten())
-    } else {
-        None
-    };
-    let embedder = Arc::new(
-        crate::Embedder::for_database(recorded_model.as_deref())
-            .context("Failed to load embedder")?,
-    );
+    let embedder = Arc::new(crate::Embedder::new().context("Failed to load embedder")?);
     tracing::info!("Embedder loaded successfully ({})", embedder.model().name());
 
     crate::mcp::run(ctx.backend().with_background_work(embedder))?;

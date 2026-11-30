@@ -185,24 +185,11 @@ impl LocalBackend {
             .clone()
     }
 
-    /// Load the embedder, automatically matching the model recorded in an existing `sand.db`
-    /// when `SAND_EMBEDDING_MODEL` is unset.
     fn embedder(&self) -> Result<Arc<Embedder>, BackendError> {
         if let Some(embedder) = self.embedder.get() {
             return Ok(embedder.clone());
         }
-        let recorded_model = if self.resolved_db_file().exists() {
-            self.with_db(|db| {
-                db.recorded_model()
-                    .map_err(failed("Failed to read database model metadata"))
-            })?
-        } else {
-            None
-        };
-        let embedder = Arc::new(
-            Embedder::for_database(recorded_model.as_deref())
-                .map_err(failed("Failed to load embedder"))?,
-        );
+        let embedder = Arc::new(Embedder::new().map_err(failed("Failed to load embedder"))?);
         Ok(self.embedder.get_or_init(|| embedder).clone())
     }
 
@@ -903,35 +890,20 @@ mod tests {
 
     #[test]
     #[ignore] // requires model download
-    fn test_existing_minilm_db_keeps_using_minilm_when_default_is_mdbr() {
+    fn test_existing_minilm_db_auto_upgrades_to_mdbr_in_place() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let minilm_path = tmp.path().join("legacy_1_0.db");
-        let fresh_path = tmp.path().join("fresh_1_1.db");
+        let db_path = tmp.path().join("legacy_1_0.db");
 
         // Simulate a sand 1.0.0 database created with all-MiniLM-L6-v2
-        {
+        let id = {
             let minilm = Embedder::with_embedding_model(EmbeddingModel::AllMiniLmL6V2).unwrap();
-            let mut db = Database::open(&minilm_path, None).unwrap();
+            let mut db = Database::open(&db_path, None).unwrap();
             db.store_item(Item::new("PostgreSQL runs on port 5432"), &minilm)
-                .unwrap();
-        }
-
-        // Opening with LocalBackend (no SAND_EMBEDDING_MODEL set) must auto-select all-MiniLM-L6-v2!
-        let legacy_backend = LocalBackend::new(minilm_path.clone(), None);
-        let recalled = legacy_backend
-            .recall("which port is Postgres on", 5)
-            .unwrap();
-        assert_eq!(recalled.result.results.len(), 1);
-        legacy_backend
-            .store(StoreRequest {
-                content: "Redis runs on port 6379".into(),
-                scope: StoreScope::Global,
-                replace_id: None,
-                created_at: None,
-            })
-            .unwrap();
+                .unwrap()
+                .id
+        };
         assert_eq!(
-            Database::open(&minilm_path, None)
+            Database::open(&db_path, None)
                 .unwrap()
                 .recorded_model()
                 .unwrap()
@@ -939,18 +911,12 @@ mod tests {
             Some("all-MiniLM-L6-v2")
         );
 
-        // Meanwhile a brand-new database automatically uses the new default (mdbr-leaf-ir)!
-        let fresh_backend = LocalBackend::new(fresh_path.clone(), None);
-        fresh_backend
-            .store(StoreRequest {
-                content: "New database defaults to mdbr-leaf-ir".into(),
-                scope: StoreScope::Global,
-                replace_id: None,
-                created_at: None,
-            })
-            .unwrap();
+        // Opening with LocalBackend automatically re-embeds existing items in place to mdbr-leaf-ir!
+        let backend = LocalBackend::new(db_path.clone(), None);
+        let recalled = backend.recall("which port is Postgres on", 5).unwrap();
+        assert_eq!(recalled.result.results[0].id, id);
         assert_eq!(
-            Database::open(&fresh_path, None)
+            Database::open(&db_path, None)
                 .unwrap()
                 .recorded_model()
                 .unwrap()
