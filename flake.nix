@@ -3,14 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
     nixbot = {
       url = "github:Mic92/nixbot";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.treefmt-nix.follows = "treefmt-nix";
     };
   };
 
@@ -18,7 +13,6 @@
     {
       self,
       nixpkgs,
-      treefmt-nix,
       nixbot,
     }:
     let
@@ -28,7 +22,7 @@
         "aarch64-linux"
       ];
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      treefmtFor = forAllSystems (pkgs: treefmt-nix.lib.evalModule pkgs ./nix/treefmt.nix);
+      treefmtFor = forAllSystems (pkgs: pkgs.treefmt.withConfig ./nix/treefmt.nix);
     in
     {
       packages = forAllSystems (pkgs: {
@@ -38,7 +32,7 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.callPackage ./nix/devshell.nix {
-          treefmt = treefmtFor.${pkgs.stdenv.hostPlatform.system}.config.build.wrapper;
+          treefmt = treefmtFor.${pkgs.stdenv.hostPlatform.system};
         };
       });
 
@@ -47,9 +41,7 @@
         inherit nixbot;
       };
 
-      formatter = forAllSystems (
-        pkgs: treefmtFor.${pkgs.stdenv.hostPlatform.system}.config.build.wrapper
-      );
+      formatter = treefmtFor;
 
       checks = forAllSystems (
         pkgs:
@@ -59,7 +51,7 @@
         {
           package = self.packages.${system}.sand;
 
-          formatting = treefmtFor.${system}.config.build.check self;
+          formatting = treefmtFor.${system}.check self;
 
           clippy = self.packages.${system}.sand.overrideAttrs (old: {
             pname = "sand-clippy";

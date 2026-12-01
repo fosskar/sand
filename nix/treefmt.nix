@@ -1,14 +1,49 @@
 {
-  projectRootFile = "flake.nix";
+  pkgs,
+  ...
+}:
+{
+  runtimeInputs = [
+    pkgs.nixfmt-rs
+    pkgs.rustfmt
+    pkgs.shellcheck
+    pkgs.shfmt
+  ];
 
-  programs = {
-    nixfmt.enable = true;
-    rustfmt = {
-      enable = true;
-      # match Cargo.toml so treefmt orders imports the way cargo fmt does
-      edition = "2024";
+  settings.formatter = {
+    nixfmt = {
+      command = "nixfmt";
+      includes = [ "*.nix" ];
     };
-    shellcheck.enable = true;
-    shfmt.enable = true;
+    rustfmt = {
+      command = "rustfmt";
+      options = [
+        "--config"
+        "skip_children=true"
+        # match Cargo.toml so treefmt orders imports the way cargo fmt does
+        "--edition"
+        "2024"
+      ];
+      includes = [ "*.rs" ];
+    };
+    shellcheck = {
+      command = "shellcheck";
+      includes = [
+        "*.sh"
+        "*.bash"
+        "*.envrc"
+        "*.envrc.*"
+      ];
+    };
+    shfmt = {
+      command = "shfmt";
+      options = [ "-w" ];
+      includes = [
+        "*.sh"
+        "*.bash"
+        "*.envrc"
+        "*.envrc.*"
+      ];
+    };
   };
 }
