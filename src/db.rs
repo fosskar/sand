@@ -91,8 +91,8 @@ impl Database {
         if path.is_dir() {
             if path.join("items.lance").exists() {
                 return Err(SandError::Database(format!(
-                    "{} is a legacy LanceDB store; sand now uses single-file SQLite. \
-                     Export with an older sand version (`sand export`) and import into a new SQLite file with `sand import`.",
+                    "{} is a legacy LanceDB store; sand >= 1.0 uses a single SQLite file \
+                     (default ~/.sand/sand.db). Point SAND_DB or --db at a SQLite file path.",
                     path.display()
                 )));
             }
