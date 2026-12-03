@@ -19,26 +19,24 @@ use crate::item::Item;
 use crate::{Database, Embedder, ListScope, StoreScope};
 
 /// Counts returned by `sand export`.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ExportStats {
     pub items: usize,
     pub edges: usize,
-    pub projects: usize,
 }
 
 /// Counts returned by `sand import`.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ImportStats {
     pub items_imported: usize,
     pub items_skipped: usize,
     pub edges_imported: usize,
-    pub projects_imported: usize,
 }
 
 /// One line in a `sand export` / `sand import` JSONL stream.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ExportRecord {
+pub(crate) enum ExportRecord {
     Item {
         id: String,
         content: String,
@@ -47,9 +45,13 @@ enum ExportRecord {
         created_at: i64,
     },
     Edge(ExportEdge),
+    /// Legacy pre-1.2 non-git directory mapping; accepted and ignored on import.
     Project {
+        #[allow(dead_code)]
         path: String,
+        #[allow(dead_code)]
         project_id: String,
+        #[allow(dead_code)]
         created_at: i64,
     },
 }
@@ -193,20 +195,20 @@ impl LocalBackend {
         Ok(self.embedder.get_or_init(|| embedder).clone())
     }
 
-    fn with_db<T>(
+    fn with_db_for<T>(
         &self,
+        project_id: Option<&str>,
         f: impl FnOnce(&mut Database) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        let current_pid = self.current_project_id();
         let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            let db = Database::open(&self.db_path, current_pid)
+            let db = Database::open(&self.db_path, project_id.map(str::to_owned))
                 .map_err(failed("Failed to open database"))?;
             *guard = Some(db);
         } else if let Some(db) = guard.as_mut()
-            && db.project_id() != current_pid.as_deref()
+            && db.project_id() != project_id
         {
-            db.set_project_id(current_pid);
+            db.set_project_id(project_id.map(str::to_owned));
         }
         f(guard.as_mut().unwrap())
     }
@@ -214,67 +216,16 @@ impl LocalBackend {
     fn open_graph(&self, db_file: &Path) -> Result<GraphStore, BackendError> {
         GraphStore::open(db_file).map_err(failed("Failed to open graph store"))
     }
-}
 
-impl Backend for LocalBackend {
-    fn project_id(&self) -> Option<String> {
-        self.current_project_id()
-    }
-
-    fn set_workspace_root(&self, root_dir: Option<&Path>) {
-        let Some(dir) = root_dir else {
-            *self.project_id.write().unwrap_or_else(|e| e.into_inner()) = None;
-            if let Ok(mut guard) = self.db.lock()
-                && let Some(db) = guard.as_mut()
-            {
-                db.set_project_id(None);
-            }
-            tracing::info!("Workspace root cleared (global context)");
-            return;
-        };
-
-        let db_file = self.resolved_db_file();
-        let project = match crate::resolve_project(dir, &db_file) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("Failed to resolve workspace root {:?}: {}", dir, e);
-                return;
-            }
-        };
-
-        if let Some(ref old_id) = project.migrate_from
-            && db_file.exists()
-        {
-            tracing::info!("Migrating project ID: {} -> {}", old_id, project.id);
-            match self.migrate_project(old_id, &project.id) {
-                Ok(()) => {
-                    if let Err(e) = crate::finish_project_migration(&db_file, old_id, &project.id) {
-                        tracing::warn!("Failed to clear migration marker: {}", e);
-                    }
-                }
-                Err(e) => tracing::warn!("Project migration deferred due to error: {}", e),
-            }
-        }
-
-        let new_pid = project.id.clone();
-        *self.project_id.write().unwrap_or_else(|e| e.into_inner()) = Some(new_pid.clone());
-        if let Ok(mut guard) = self.db.lock()
-            && let Some(db) = guard.as_mut()
-        {
-            db.set_project_id(Some(new_pid));
-        }
-        tracing::info!(
-            "Workspace root updated: {:?} (project {})",
-            project.root,
-            project.id
-        );
-    }
-
-    fn store(&self, request: StoreRequest) -> Result<Stored, BackendError> {
+    /// Store an item on behalf of `current_pid` (`None` = global context).
+    pub fn store_for(
+        &self,
+        current_pid: Option<&str>,
+        request: StoreRequest,
+    ) -> Result<Stored, BackendError> {
         let embedder = self.embedder()?;
-        let current_pid = self.current_project_id();
 
-        let (stored, had_conflicts, db_file) = self.with_db(|db| {
+        let (stored, had_conflicts, db_file) = self.with_db_for(current_pid, |db| {
             let db_file = db.path().to_path_buf();
             let graph = self.open_graph(&db_file)?;
 
@@ -288,7 +239,7 @@ impl Backend for LocalBackend {
                         .map_err(failed("Failed to look up item"))?
                     {
                         Some(existing) => {
-                            if let Some(ref current_pid) = current_pid
+                            if let Some(current_pid) = current_pid
                                 && let Some(ref item_pid) = existing.project_id
                                 && item_pid != current_pid
                             {
@@ -316,11 +267,16 @@ impl Backend for LocalBackend {
             }
 
             if request.scope == StoreScope::Project
-                && let Some(ref project_id) = current_pid
+                && let Some(project_id) = current_pid
             {
                 item = item.with_project_id(project_id);
             }
             let item_project_id = item.project_id.clone();
+            let effective_scope = if item_project_id.is_some() {
+                StoreScope::Project
+            } else {
+                StoreScope::Global
+            };
 
             let store_result = db
                 .store_item(item, &embedder)
@@ -363,6 +319,7 @@ impl Backend for LocalBackend {
             Ok((
                 Stored {
                     id: new_id,
+                    scope: effective_scope,
                     potential_conflicts: store_result.potential_conflicts,
                     replaced_id,
                 },
@@ -371,12 +328,13 @@ impl Backend for LocalBackend {
             ))
         })?;
 
+        let pid_owned = current_pid.map(str::to_owned);
         match &self.background {
             Some(worker) if had_conflicts => {
-                worker.send(BgJob::Consolidate(current_pid));
+                worker.send(BgJob::Consolidate(pid_owned));
             }
             None if had_conflicts => {
-                if let Err(e) = run_consolidation_batch(&db_file, current_pid) {
+                if let Err(e) = run_consolidation_batch(&db_file, pid_owned) {
                     tracing::warn!("consolidation after store failed: {}", e);
                 }
             }
@@ -386,11 +344,28 @@ impl Backend for LocalBackend {
         Ok(stored)
     }
 
-    fn recall(&self, query: &str, limit: usize) -> Result<Recalled, BackendError> {
-        let embedder = self.embedder()?;
-        let current_pid = self.current_project_id();
+    /// Recall items on behalf of `current_pid` (`None` = global context).
+    pub fn recall_for(
+        &self,
+        current_pid: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Recalled, BackendError> {
+        if !self.resolved_db_file().exists() {
+            return Ok(Recalled {
+                result: RecallResult {
+                    results: Vec::new(),
+                    graph_expanded: Vec::new(),
+                    suggested: Vec::new(),
+                    raw_similarities: HashMap::new(),
+                },
+                related_ids: HashMap::new(),
+            });
+        }
 
-        let (result, related_ids) = self.with_db(|db| {
+        let embedder = self.embedder()?;
+
+        let (result, related_ids) = self.with_db_for(current_pid, |db| {
             let graph = self.open_graph(db.path())?;
             let config = RecallConfig::default();
             let result = recall_pipeline(db, &graph, &embedder, query, limit, &config)
@@ -411,7 +386,7 @@ impl Backend for LocalBackend {
         if !result.results.is_empty()
             && let Some(worker) = &self.background
         {
-            worker.send(BgJob::Consolidate(current_pid));
+            worker.send(BgJob::Consolidate(current_pid.map(str::to_owned)));
             let ids = result.results.iter().map(|r| r.id.clone()).collect();
             worker.send(BgJob::CoAccess(ids));
 
@@ -427,19 +402,31 @@ impl Backend for LocalBackend {
         })
     }
 
-    fn list(&self, limit: usize, scope: ListScope) -> Result<Vec<Item>, BackendError> {
-        self.with_db(|db| {
+    /// List items on behalf of `current_pid` (`None` = global context).
+    pub fn list_for(
+        &self,
+        current_pid: Option<&str>,
+        limit: usize,
+        scope: ListScope,
+    ) -> Result<Vec<Item>, BackendError> {
+        if !self.resolved_db_file().exists() {
+            return Ok(Vec::new());
+        }
+        self.with_db_for(current_pid, |db| {
             db.list_items(Some(limit), scope)
                 .map_err(failed("Failed to list items"))
         })
     }
 
-    fn forget(&self, id: &str) -> Result<(), BackendError> {
-        let current_pid = self.current_project_id();
-        self.with_db(|db| {
+    /// Delete an item on behalf of `current_pid` (`None` = global context).
+    pub fn forget_for(&self, current_pid: Option<&str>, id: &str) -> Result<(), BackendError> {
+        if !self.resolved_db_file().exists() {
+            return Err(BackendError::NotFound(id.to_string()));
+        }
+        self.with_db_for(current_pid, |db| {
             let graph = self.open_graph(db.path())?;
 
-            if let Some(ref current_pid) = current_pid {
+            if let Some(current_pid) = current_pid {
                 match db.get_item(id).map_err(failed("Failed to look up item"))? {
                     Some(item) => {
                         if let Some(ref item_pid) = item.project_id
@@ -466,13 +453,81 @@ impl Backend for LocalBackend {
             }
         })
     }
+}
+
+impl Backend for LocalBackend {
+    fn target_description(&self) -> String {
+        self.resolved_db_file().display().to_string()
+    }
+
+    fn project_id(&self) -> Option<String> {
+        self.current_project_id()
+    }
+
+    fn set_workspace_root(&self, root_dir: Option<&Path>) {
+        let Some(dir) = root_dir else {
+            *self.project_id.write().unwrap_or_else(|e| e.into_inner()) = None;
+            tracing::info!("Workspace root cleared (global context)");
+            return;
+        };
+
+        match crate::resolve_project(dir) {
+            Ok(Some(project)) => {
+                *self.project_id.write().unwrap_or_else(|e| e.into_inner()) =
+                    Some(project.id.clone());
+                tracing::info!(
+                    "Workspace root updated: {:?} (project {})",
+                    project.root,
+                    project.id
+                );
+            }
+            Ok(None) => {
+                *self.project_id.write().unwrap_or_else(|e| e.into_inner()) = None;
+                tracing::info!(
+                    "Workspace root updated: {:?} (non-git directory, global context)",
+                    dir
+                );
+            }
+            Err(e) => {
+                tracing::warn!("Failed to resolve workspace root {:?}: {}", dir, e);
+            }
+        }
+    }
+
+    fn store(&self, request: StoreRequest) -> Result<Stored, BackendError> {
+        let current_pid = self.current_project_id();
+        self.store_for(current_pid.as_deref(), request)
+    }
+
+    fn recall(&self, query: &str, limit: usize) -> Result<Recalled, BackendError> {
+        let current_pid = self.current_project_id();
+        self.recall_for(current_pid.as_deref(), query, limit)
+    }
+
+    fn list(&self, limit: usize, scope: ListScope) -> Result<Vec<Item>, BackendError> {
+        let current_pid = self.current_project_id();
+        self.list_for(current_pid.as_deref(), limit, scope)
+    }
+
+    fn forget(&self, id: &str) -> Result<(), BackendError> {
+        let current_pid = self.current_project_id();
+        self.forget_for(current_pid.as_deref(), id)
+    }
 
     fn stats(&self) -> Result<DatabaseStats, BackendError> {
-        self.with_db(|db| db.stats().map_err(failed("Failed to read statistics")))
+        if !self.resolved_db_file().exists() {
+            return Ok(DatabaseStats::default());
+        }
+        self.with_db_for(None, |db| {
+            db.stats().map_err(failed("Failed to read statistics"))
+        })
     }
 
     fn export(&self, out: &mut dyn Write) -> Result<ExportStats, BackendError> {
-        self.with_db(|db| {
+        if !self.resolved_db_file().exists() {
+            return Ok(ExportStats::default());
+        }
+        self.with_db_for(None, |db| {
             let db_file = db.path().to_path_buf();
             let graph = self.open_graph(&db_file)?;
 
@@ -484,8 +539,6 @@ impl Backend for LocalBackend {
             let edges = graph
                 .export_edges()
                 .map_err(failed("Failed to read graph edges for export"))?;
-            let projects = crate::export_projects(&db_file)
-                .map_err(failed("Failed to read projects for export"))?;
 
             for item in &items {
                 let rec = ExportRecord::Item {
@@ -506,21 +559,9 @@ impl Backend for LocalBackend {
                 writeln!(out).map_err(failed("Failed to write export output"))?;
             }
 
-            for (path, project_id, created_at) in &projects {
-                let rec = ExportRecord::Project {
-                    path: path.clone(),
-                    project_id: project_id.clone(),
-                    created_at: *created_at,
-                };
-                serde_json::to_writer(&mut *out, &rec)
-                    .map_err(failed("Failed to serialize export record"))?;
-                writeln!(out).map_err(failed("Failed to write export output"))?;
-            }
-
             Ok(ExportStats {
                 items: items.len(),
                 edges: edges.len(),
-                projects: projects.len(),
             })
         })
     }
@@ -529,7 +570,7 @@ impl Backend for LocalBackend {
         let embedder = self.embedder()?;
         let mut stats = ImportStats::default();
 
-        self.with_db(|db| {
+        self.with_db_for(None, |db| {
             let db_file = db.path().to_path_buf();
             let graph = self.open_graph(&db_file)?;
 
@@ -599,31 +640,13 @@ impl Backend for LocalBackend {
                             .map_err(failed("Failed to import graph edge"))?;
                         stats.edges_imported += 1;
                     }
-                    ExportRecord::Project {
-                        path,
-                        project_id,
-                        created_at,
-                    } => {
-                        crate::import_project(&db_file, &path, &project_id, created_at)
-                            .map_err(failed("Failed to import project mapping"))?;
-                        stats.projects_imported += 1;
+                    ExportRecord::Project { .. } => {
+                        // Legacy non-git directory mappings are ignored; non-git directories are global.
                     }
                 }
             }
 
             Ok(stats)
-        })
-    }
-
-    fn migrate_project(&self, old_id: &str, new_id: &str) -> Result<(), BackendError> {
-        self.with_db(|db| {
-            db.migrate_project_id(old_id, new_id)
-                .map_err(failed("Failed to migrate items"))?;
-            let graph = self.open_graph(db.path())?;
-            graph
-                .migrate_project_id(old_id, new_id)
-                .map_err(failed("Failed to migrate graph nodes"))?;
-            Ok(())
         })
     }
 
@@ -738,8 +761,7 @@ pub fn recall_pipeline(
                         });
                         let same_project = match (db.project_id(), item.project_id.as_deref()) {
                             (Some(current), Some(item_pid)) => current == item_pid,
-                            (_, None) => true,
-                            _ => false,
+                            _ => true,
                         };
                         if same_project {
                             entry["content"] = json!(sr.content);
@@ -771,8 +793,7 @@ pub fn recall_pipeline(
                     if let Some(item) = item_map.get(co_id.as_str()) {
                         let same_project = match (db.project_id(), item.project_id.as_deref()) {
                             (Some(current), Some(item_pid)) => current == item_pid,
-                            (_, None) => true,
-                            _ => false,
+                            _ => true,
                         };
                         let mut entry = json!({
                             "id": item.id,
@@ -866,26 +887,55 @@ mod tests {
     }
 
     #[test]
-    fn test_set_workspace_root_switches_project_dynamically() {
+    fn test_set_workspace_root_non_git_resolves_to_global() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = tmp.path().join("sand.db");
         let dir_a = tmp.path().join("ws_a");
-        let dir_b = tmp.path().join("ws_b");
         std::fs::create_dir(&dir_a).unwrap();
-        std::fs::create_dir(&dir_b).unwrap();
 
-        let backend = LocalBackend::new(db_path, None);
-        assert!(backend.project_id().is_none());
+        let backend = LocalBackend::new(
+            db_path,
+            Some("00000000000000000000000000000000000000aa".into()),
+        );
+        assert!(backend.project_id().is_some());
 
         backend.set_workspace_root(Some(&dir_a));
-        let pid_a = backend.project_id().unwrap();
-
-        backend.set_workspace_root(Some(&dir_b));
-        let pid_b = backend.project_id().unwrap();
-        assert_ne!(pid_a, pid_b);
-
-        backend.set_workspace_root(None);
         assert!(backend.project_id().is_none());
+    }
+
+    #[test]
+    fn test_per_project_methods_isolate_concurrent_callers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("sand.db");
+
+        {
+            let mut db = Database::open(&db_path, None).unwrap();
+            let mut item_a = Item::new("note a").with_project_id("proj-a");
+            item_a.embedding = vec![1.0, 0.0, 0.0, 0.0];
+            db.insert_item_and_chunks(&item_a, &[]).unwrap();
+
+            let mut item_b = Item::new("note b").with_project_id("proj-b");
+            item_b.embedding = vec![0.0, 1.0, 0.0, 0.0];
+            db.insert_item_and_chunks(&item_b, &[]).unwrap();
+        }
+
+        let backend = Arc::new(LocalBackend::new(db_path, None));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let b = backend.clone();
+                s.spawn(move || {
+                    let a_items = b.list_for(Some("proj-a"), 10, ListScope::Project).unwrap();
+                    assert_eq!(a_items.len(), 1);
+                    assert_eq!(a_items[0].content, "note a");
+                });
+                let b2 = backend.clone();
+                s.spawn(move || {
+                    let b_items = b2.list_for(Some("proj-b"), 10, ListScope::Project).unwrap();
+                    assert_eq!(b_items.len(), 1);
+                    assert_eq!(b_items[0].content, "note b");
+                });
+            }
+        });
     }
 
     #[test]

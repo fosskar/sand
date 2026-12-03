@@ -105,7 +105,7 @@ pub struct StoreResult {
 }
 
 /// Information about a potential conflict
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ConflictInfo {
     /// The ID of the conflicting item
     pub id: String,

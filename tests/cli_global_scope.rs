@@ -21,6 +21,26 @@ fn sand(project: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn git_init_with_commit(dir: &Path, msg: &str) {
+    for args in [
+        &["init", "--quiet"][..],
+        &["commit", "--quiet", "--allow-empty", "-m", msg][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@test.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@test.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
 fn list(project: &Path, scope: &str) -> Vec<(String, String)> {
     sand(project, &["list", "--scope", scope])["items"]
         .as_array()
@@ -36,12 +56,19 @@ fn list(project: &Path, scope: &str) -> Vec<(String, String)> {
 }
 
 #[test]
-#[ignore] // requires model download
-fn test_cli_store_global_scope_is_global() {
+#[ignore] // requires model download and git
+fn test_cli_store_global_scope_is_global_and_non_git_defaults_to_global() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let (project_a, project_b) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (project_a, project_b, umbrella) = (
+        tmp.path().join("a"),
+        tmp.path().join("b"),
+        tmp.path().join("umbrella"),
+    );
     std::fs::create_dir(&project_a).unwrap();
     std::fs::create_dir(&project_b).unwrap();
+    std::fs::create_dir(&umbrella).unwrap();
+    git_init_with_commit(&project_a, "repo a");
+    git_init_with_commit(&project_b, "repo b");
 
     let old_id = sand(
         &project_a,
@@ -94,6 +121,19 @@ fn test_cli_store_global_scope_is_global() {
         .expect("recall should return the global item");
     assert!(hit.get("cross_project").is_none(), "got: {}", hit);
 
+    // Non-git directory ("umbrella") automatically stores and lists in global scope by default.
+    let umbrella_stored = sand(&umbrella, &["store", "workspace umbrella note"]);
+    assert_eq!(umbrella_stored["scope"], "global");
+    let default_umbrella_list = sand(&umbrella, &["list"])["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(default_umbrella_list, 2);
+
     sand(&project_b, &["forget", &new_id]);
+    sand(
+        &project_a,
+        &["forget", umbrella_stored["id"].as_str().unwrap()],
+    );
     assert!(list(&project_a, "all").is_empty());
 }

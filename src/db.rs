@@ -52,10 +52,12 @@ pub fn is_valid_id(s: &str) -> bool {
 }
 
 /// Database statistics.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DatabaseStats {
+    pub exists: bool,
     pub item_count: usize,
     pub chunk_count: usize,
+    pub size_bytes: u64,
 }
 
 /// Flat packed in-memory vector cache for fast exact cosine search.
@@ -928,7 +930,7 @@ impl Database {
         }
     }
 
-    /// Get database statistics (item count and chunk count).
+    /// Get database statistics (item count, chunk count, and file size).
     pub fn stats(&self) -> Result<DatabaseStats> {
         let item_count: i64 = self
             .conn
@@ -938,28 +940,13 @@ impl Database {
             .conn
             .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
             .map_err(|e| SandError::Database(format!("Count failed: {}", e)))?;
+        let size_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok(DatabaseStats {
+            exists: true,
             item_count: item_count.max(0) as usize,
             chunk_count: chunk_count.max(0) as usize,
+            size_bytes,
         })
-    }
-
-    /// Migrate all items from `old_id` to `new_id`.
-    pub fn migrate_project_id(&self, old_id: &str, new_id: &str) -> Result<usize> {
-        let updated = self
-            .conn
-            .execute(
-                "UPDATE items SET project_id = ?1 WHERE project_id = ?2",
-                params![new_id, old_id],
-            )
-            .map_err(|e| SandError::Database(format!("Failed to migrate items: {}", e)))?;
-        if updated > 0 {
-            info!(
-                "Migrated {} items from project {} to {}",
-                updated, old_id, new_id
-            );
-        }
-        Ok(updated)
     }
 
     // ==================== Internal Helpers ====================

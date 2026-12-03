@@ -15,7 +15,7 @@ use super::protocol::{
     ListRootsResult, ListToolsResult, MCP_VERSION, METHOD_NOT_FOUND, OutboundRequest, PARSE_ERROR,
     Response, ServerCapabilities, ServerInfo, ToolsCapability,
 };
-use super::tools::{execute_tool, get_tools};
+use super::tools::{execute_tool, execute_tool_on, get_tools};
 
 const ROOTS_REQ_PREFIX: &str = "sand-roots-";
 
@@ -24,6 +24,130 @@ const ROOTS_REQ_PREFIX: &str = "sand-roots-";
 pub struct RateLimitState {
     pub window_start_ms: u64,
     pub count: u64,
+}
+
+impl RateLimitState {
+    pub fn new() -> Self {
+        Self {
+            window_start_ms: 0,
+            count: 0,
+        }
+    }
+}
+
+impl Default for RateLimitState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of handling a stateless MCP Streamable HTTP `POST /mcp` request body.
+pub enum HttpMcpOutcome {
+    /// Return `200 OK` with `application/json` body.
+    Json(String),
+    /// Notification or client response accepted with no reply body (`202 Accepted`).
+    Accepted,
+}
+
+/// Handle a JSON-RPC 2.0 body (single message or batch) for stateless HTTP `POST /mcp`.
+pub fn handle_http_mcp_body(
+    backend: &impl Backend,
+    rate_limit: &Mutex<RateLimitState>,
+    body: &str,
+) -> HttpMcpOutcome {
+    let trimmed = body.trim();
+    if trimmed.starts_with('[') {
+        let batch = match serde_json::from_str::<Vec<Value>>(trimmed) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                let resp = Response::error(None, INVALID_REQUEST, "Empty JSON-RPC batch");
+                return HttpMcpOutcome::Json(
+                    serde_json::to_string(&resp).expect("Response serialization"),
+                );
+            }
+            Err(e) => {
+                tracing::error!("Parse error in batch: {}", e);
+                let resp =
+                    Response::error(None, PARSE_ERROR, "Parse error: invalid JSON-RPC request");
+                return HttpMcpOutcome::Json(
+                    serde_json::to_string(&resp).expect("Response serialization"),
+                );
+            }
+        };
+        let mut responses = Vec::new();
+        for item in batch {
+            if let Some(resp) = process_http_value(backend, rate_limit, item) {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            HttpMcpOutcome::Accepted
+        } else {
+            HttpMcpOutcome::Json(
+                serde_json::to_string(&responses).expect("Batch response serialization"),
+            )
+        }
+    } else {
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("Parse error: {}", e);
+                let resp =
+                    Response::error(None, PARSE_ERROR, "Parse error: invalid JSON-RPC request");
+                return HttpMcpOutcome::Json(
+                    serde_json::to_string(&resp).expect("Response serialization"),
+                );
+            }
+        };
+        match process_http_value(backend, rate_limit, val) {
+            Some(resp) => {
+                HttpMcpOutcome::Json(serde_json::to_string(&resp).expect("Response serialization"))
+            }
+            None => HttpMcpOutcome::Accepted,
+        }
+    }
+}
+
+fn process_http_value(
+    backend: &impl Backend,
+    rate_limit: &Mutex<RateLimitState>,
+    val: Value,
+) -> Option<Response> {
+    let msg: IncomingMessage = match serde_json::from_value(val) {
+        Ok(m) => m,
+        Err(_) => {
+            return Some(Response::error(
+                None,
+                INVALID_REQUEST,
+                "Invalid JSON-RPC message",
+            ));
+        }
+    };
+
+    if msg.jsonrpc != "2.0" {
+        return Some(Response::error(
+            msg.id,
+            INVALID_REQUEST,
+            "Invalid JSON-RPC version, expected 2.0",
+        ));
+    }
+
+    let method = msg.method?;
+    let is_notification = msg.id.is_none();
+
+    match method.as_str() {
+        "initialize" => Some(handle_initialize(msg.id)),
+        "notifications/initialized" | "initialized" | "notifications/roots/list_changed" => None,
+        "tools/list" => Some(handle_list_tools(msg.id)),
+        "tools/call" => Some(handle_call_tool_on(backend, rate_limit, msg.id, msg.params)),
+        "ping" => Some(handle_ping(msg.id)),
+        _ if is_notification => None,
+        _ => Some(Response::error(
+            msg.id,
+            METHOD_NOT_FOUND,
+            &format!("Unknown method: {}", method),
+        )),
+    }
 }
 
 /// Server context holding shared resources.
@@ -344,48 +468,15 @@ fn handle_call_tool<B: Backend>(
     id: Option<Value>,
     params: Option<Value>,
 ) -> Response {
-    let params: CallToolParams = match params {
-        Some(p) => match serde_json::from_value(p) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!("Invalid tool call params: {}", e);
-                return Response::error(id, INVALID_PARAMS, "Invalid params");
-            }
-        },
-        None => {
-            return Response::error(id, INVALID_PARAMS, "Missing params");
-        }
+    let params: CallToolParams = match parse_call_tool_params(id.clone(), params) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     tracing::info!("Calling tool: {}", params.name);
 
-    {
-        const MAX_CALLS_PER_MINUTE: u64 = 600;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let mut state = ctx.rate_limit.lock().unwrap_or_else(|e| {
-            tracing::warn!("Rate limiter mutex was poisoned, recovering with reset");
-            let mut guard = e.into_inner();
-            guard.window_start_ms = 0;
-            guard.count = 0;
-            guard
-        });
-        if now_ms.saturating_sub(state.window_start_ms) > 60_000 {
-            state.window_start_ms = now_ms;
-            state.count = 0;
-        }
-        state.count += 1;
-        if state.count > MAX_CALLS_PER_MINUTE {
-            let result =
-                super::protocol::CallToolResult::error("Rate limit exceeded, try again later");
-            return Response::success(
-                id,
-                serde_json::to_value(result).expect("CallToolResult serialization"),
-            );
-        }
+    if let Some(resp) = check_rate_limit(&ctx.rate_limit, id.clone()) {
+        return resp;
     }
 
     let result = execute_tool(ctx, &params.name, params.arguments);
@@ -394,6 +485,73 @@ fn handle_call_tool<B: Backend>(
         id,
         serde_json::to_value(result).expect("CallToolResult serialization"),
     )
+}
+
+fn handle_call_tool_on(
+    backend: &impl Backend,
+    rate_limit: &Mutex<RateLimitState>,
+    id: Option<Value>,
+    params: Option<Value>,
+) -> Response {
+    let params: CallToolParams = match parse_call_tool_params(id.clone(), params) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    tracing::info!("Calling tool (HTTP MCP): {}", params.name);
+
+    if let Some(resp) = check_rate_limit(rate_limit, id.clone()) {
+        return resp;
+    }
+
+    let result = execute_tool_on(backend, &params.name, params.arguments);
+
+    Response::success(
+        id,
+        serde_json::to_value(result).expect("CallToolResult serialization"),
+    )
+}
+
+fn parse_call_tool_params(
+    id: Option<Value>,
+    params: Option<Value>,
+) -> std::result::Result<CallToolParams, Response> {
+    match params {
+        Some(p) => serde_json::from_value(p).map_err(|e| {
+            tracing::debug!("Invalid tool call params: {}", e);
+            Response::error(id, INVALID_PARAMS, "Invalid params")
+        }),
+        None => Err(Response::error(id, INVALID_PARAMS, "Missing params")),
+    }
+}
+
+fn check_rate_limit(rate_limit: &Mutex<RateLimitState>, id: Option<Value>) -> Option<Response> {
+    const MAX_CALLS_PER_MINUTE: u64 = 600;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let mut state = rate_limit.lock().unwrap_or_else(|e| {
+        tracing::warn!("Rate limiter mutex was poisoned, recovering with reset");
+        let mut guard = e.into_inner();
+        guard.window_start_ms = 0;
+        guard.count = 0;
+        guard
+    });
+    if now_ms.saturating_sub(state.window_start_ms) > 60_000 {
+        state.window_start_ms = now_ms;
+        state.count = 0;
+    }
+    state.count += 1;
+    if state.count > MAX_CALLS_PER_MINUTE {
+        let result = super::protocol::CallToolResult::error("Rate limit exceeded, try again later");
+        return Some(Response::success(
+            id,
+            serde_json::to_value(result).expect("CallToolResult serialization"),
+        ));
+    }
+    None
 }
 
 fn handle_ping(id: Option<Value>) -> Response {
@@ -426,14 +584,140 @@ mod tests {
     }
 
     #[test]
+    fn test_http_mcp_stateless_requests_and_notifications() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = LocalBackend::new(tmp.path().join("sand.db"), None);
+        let rate_limit = Mutex::new(RateLimitState::new());
+
+        // initialize -> Json
+        let HttpMcpOutcome::Json(init_json) = handle_http_mcp_body(
+            &backend,
+            &rate_limit,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "roots": { "listChanged": true } },
+                    "clientInfo": { "name": "http-client", "version": "1.0" }
+                }
+            })
+            .to_string(),
+        ) else {
+            panic!("expected Json response for initialize");
+        };
+        let init_val: Value = serde_json::from_str(&init_json).unwrap();
+        assert_eq!(init_val["result"]["serverInfo"]["name"], "sand");
+
+        // notifications/initialized -> Accepted (202, no roots/list request on stateless HTTP)
+        assert!(matches!(
+            handle_http_mcp_body(
+                &backend,
+                &rate_limit,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized"
+                })
+                .to_string(),
+            ),
+            HttpMcpOutcome::Accepted
+        ));
+
+        // tools/list -> 4 tools
+        let HttpMcpOutcome::Json(tools_json) = handle_http_mcp_body(
+            &backend,
+            &rate_limit,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            })
+            .to_string(),
+        ) else {
+            panic!("expected Json response for tools/list");
+        };
+        let tools_val: Value = serde_json::from_str(&tools_json).unwrap();
+        assert_eq!(tools_val["result"]["tools"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
     fn test_mcp_roots_handshake_and_dynamic_workspace_switching() {
+        struct RecordingBackend {
+            root: Mutex<Option<PathBuf>>,
+        }
+        impl Backend for RecordingBackend {
+            fn target_description(&self) -> String {
+                "mock".into()
+            }
+            fn project_id(&self) -> Option<String> {
+                self.root
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            }
+            fn set_workspace_root(&self, root_dir: Option<&std::path::Path>) {
+                *self.root.lock().unwrap() = root_dir.map(PathBuf::from);
+            }
+            fn store(
+                &self,
+                _: crate::backend::StoreRequest,
+            ) -> std::result::Result<crate::backend::Stored, crate::backend::BackendError>
+            {
+                unimplemented!()
+            }
+            fn recall(
+                &self,
+                _: &str,
+                _: usize,
+            ) -> std::result::Result<crate::backend::Recalled, crate::backend::BackendError>
+            {
+                unimplemented!()
+            }
+            fn list(
+                &self,
+                _: usize,
+                _: crate::ListScope,
+            ) -> std::result::Result<Vec<crate::item::Item>, crate::backend::BackendError>
+            {
+                unimplemented!()
+            }
+            fn forget(&self, _: &str) -> std::result::Result<(), crate::backend::BackendError> {
+                unimplemented!()
+            }
+            fn stats(
+                &self,
+            ) -> std::result::Result<crate::db::DatabaseStats, crate::backend::BackendError>
+            {
+                unimplemented!()
+            }
+            fn export(
+                &self,
+                _: &mut dyn Write,
+            ) -> std::result::Result<crate::backend::ExportStats, crate::backend::BackendError>
+            {
+                unimplemented!()
+            }
+            fn import(
+                &self,
+                _: &mut dyn BufRead,
+            ) -> std::result::Result<crate::backend::ImportStats, crate::backend::BackendError>
+            {
+                unimplemented!()
+            }
+            fn finish(&self) {}
+        }
+
         let tmp = tempfile::TempDir::new().unwrap();
         let ws_a = tmp.path().join("project alpha");
         let ws_b = tmp.path().join("project_beta");
         std::fs::create_dir(&ws_a).unwrap();
         std::fs::create_dir(&ws_b).unwrap();
 
-        let backend = LocalBackend::new(tmp.path().join("sand.db"), None);
+        let backend = RecordingBackend {
+            root: Mutex::new(None),
+        };
         let ctx = ServerContext::new(backend);
 
         // 1. Client initializes WITH roots capability
@@ -482,7 +766,10 @@ mod tests {
             .to_string(),
         );
         assert!(reply_out.is_empty());
-        let pid_a = ctx.backend.project_id().expect("project_id set for ws_a");
+        assert_eq!(
+            ctx.backend.project_id().as_deref(),
+            Some(ws_a.to_str().unwrap())
+        );
 
         // 4. Client notifies roots/list_changed -> server requests roots/list again
         let changed_out = process_message(
@@ -497,7 +784,7 @@ mod tests {
         let req_2: Value = serde_json::from_str(&changed_out[0]).unwrap();
         assert_eq!(req_2["id"], "sand-roots-2");
 
-        // 5. Client replies with ws_b -> active project switches live!
+        // 5. Client replies with ws_b -> active workspace switches live!
         let uri_b = format!("file://{}", ws_b.to_str().unwrap());
         process_message(
             &ctx,
@@ -510,7 +797,21 @@ mod tests {
             })
             .to_string(),
         );
-        let pid_b = ctx.backend.project_id().expect("project_id set for ws_b");
-        assert_ne!(pid_a, pid_b);
+        assert_eq!(
+            ctx.backend.project_id().as_deref(),
+            Some(ws_b.to_str().unwrap())
+        );
+
+        // 6. Empty roots clears active workspace
+        process_message(
+            &ctx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "sand-roots-3",
+                "result": { "roots": [] }
+            })
+            .to_string(),
+        );
+        assert!(ctx.backend.project_id().is_none());
     }
 }

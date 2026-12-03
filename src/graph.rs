@@ -430,25 +430,6 @@ impl GraphStore {
         Ok(map)
     }
 
-    /// Migrate all graph nodes from `old_id` to `new_id`.
-    pub fn migrate_project_id(&self, old_id: &str, new_id: &str) -> Result<usize> {
-        let updated = self
-            .conn
-            .execute(
-                "UPDATE graph_nodes SET project_id = ?1 WHERE project_id = ?2",
-                params![new_id, old_id],
-            )
-            .map_err(|e| SandError::Database(format!("Failed to migrate graph nodes: {}", e)))?;
-
-        if updated > 0 {
-            debug!(
-                "Migrated {} graph nodes from project {} to {}",
-                updated, old_id, new_id
-            );
-        }
-        Ok(updated)
-    }
-
     /// Export all graph edges for `sand export`.
     pub fn export_edges(&self) -> Result<Vec<ExportEdge>> {
         let mut stmt = self
