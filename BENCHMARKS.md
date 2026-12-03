@@ -2,12 +2,43 @@
 
 This file has two parts:
 
-- [sand 1.1.1 latency](#sand-111-latency): measured on this repository's code, with the commands to repeat it.
-- [Sediment comparison](#sediment-comparison-historical): retrieval quality and latency that rendro measured on Sediment against five MCP memory systems. Those numbers predate sand and are kept for reference.
+- [sand 1.2 benchmarks](#sand-12-benchmarks): retrieval quality, temporal ranking, and latency measured on this repository's code, with the commands to repeat them.
+- [Sediment comparison (historical)](#sediment-comparison-historical): retrieval quality and latency that rendro measured on Sediment 0.4.3 against five MCP memory systems in February 2026, kept for historical comparison.
 
-## sand 1.1.1 latency
+## sand 1.2 benchmarks
 
-Measured on 2026-12-01: AMD Ryzen 9 9955HX (16 cores, 32 threads), 91 GB RAM, NixOS x86_64. Release build (`cargo build --release`, 10,814,016 bytes stripped), default model `mdbr-leaf-ir`, model files already cached and their `.verified` stamps present. All runs used a database under `/tmp` through `SAND_DB`.
+Measured on AMD Ryzen 9 9955HX (16 cores, 32 threads), 91 GB RAM, NixOS x86_64. Release build (`cargo build --release`), default model `mdbr-leaf-ir`, model files cached with `.verified` stamps present.
+
+### Retrieval quality & MCP latency (`sediment-benchmark`)
+
+Evaluated on 2026-12-03 against the upstream [sediment-benchmark](https://github.com/rendro/sediment-benchmark) dataset (1,000 developer memories across 6 categories, 200 ground-truth queries, and 50 temporal update sequences, built with `--features bench` so backdated `created_at` timestamps are honored in the temporal phase):
+
+| Metric | sand 1.2 (`mdbr-leaf-ir`) | Sediment 0.4.3 *(historical, M3 Max)* |
+|--------|---------------------------|---------------------------------------|
+| Recall@1 | **55.5%** | 50.0% |
+| Recall@5 | **86.5%** | 77.5% |
+| MRR | **69.5%** | 61.9% |
+| nDCG@5 | **65.8%** | 58.7% |
+| Recency@1 | **100.0%** | **100.0%** |
+| Recency@3 | **100.0%** | **100.0%** |
+| Temporal MRR | **100.0%** (mean rank 1.00) | **100.0%** (mean rank 1.00) |
+| Stdio MCP `store` (p50 / p95 / p99) | **11.5 ms** / 16.1 ms / 26.8 ms | 50 ms / 63 ms / 65 ms |
+| Stdio MCP `recall` (p50 / p95 / p99) | **15.2 ms** / 19.3 ms / 22.0 ms | 103 ms / 110 ms / 124 ms |
+| `sand serve` HTTP `store` (p50 / p95) | **14.5 ms** / 66.3 ms | — |
+| `sand serve` HTTP `recall` (p50 / p95) | **14.6 ms** / 19.7 ms | — |
+
+*(Of the 1,000 benchmark memories, 2 are exact normalized duplicates merged automatically by `sand`, leaving 998 distinct items stored; unlike Sediment, `sand` links near-duplicates via `RELATED` graph edges rather than deleting notes above `0.95` cosine similarity.)*
+
+#### Category breakdown (`sand 1.2` vs historical baselines)
+
+| Category | sand 1.2 R@5 | Sediment R@5 | Chroma/Mem0 R@5 | sand 1.2 MRR | Sediment MRR | Chroma/Mem0 MRR |
+|----------|--------------|--------------|-----------------|--------------|--------------|-----------------|
+| `architecture` | **85.7%** | 82.9% | 71.4% | **72.0%** | 66.8% | 55.8% |
+| `code_patterns` | **94.3%** | 88.6% | 88.6% | **78.2%** | 70.4% | 71.1% |
+| `cross_project` | **81.2%** | 65.6% | 68.8% | **66.0%** | 50.7% | 47.1% |
+| `project_facts` | **81.8%** | 60.6% | 75.8% | **63.4%** | 51.6% | 59.2% |
+| `troubleshooting` | **90.6%** | 78.1% | 81.2% | **72.0%** | 63.2% | 62.8% |
+| `user_preferences` | 84.8% | **87.9%** | 84.9% | 64.3% | 67.6% | **67.9%** |
 
 ### CLI process time
 
@@ -51,10 +82,6 @@ Each model got its own copy of the 1,000-note store, originally embedded with `m
 
 After the switch, `meta` in each copy named the new model and dimension, and all 1,000 vectors had the new size (3,072 bytes for `bge-base-en-v1.5`, 1,536 bytes for `all-MiniLM-L6-v2`).
 
-### Not measured
-
-sand 1.1.1 has not been run against sediment-benchmark, so there are no retrieval-quality numbers (R@1, MRR, Recency@1) for it, for `mdbr-leaf-ir`, or for the SQLite + FTS5 union search.
-
 ### Repeating the measurements
 
 ```bash
@@ -71,7 +98,7 @@ RAYON_NUM_THREADS=4 cargo bench --bench recall_bench
 
 rendro measured everything below on Sediment with [sediment-benchmark](https://github.com/rendro/sediment-benchmark) in February 2026 (Sediment 0.4.3, and the multi-model build after it for the model comparison): 1,000 developer memories and 200 search queries. Sediment stored vectors in LanceDB, used `all-MiniLM-L6-v2` by default, and ranked with an access-frequency factor and a trust bonus.
 
-The numbers do not describe sand 1.1.1:
+The numbers below were measured on Sediment 0.4.3, before sand's storage, ranking, and model changes:
 
 - sand ranks without the access-frequency factor and the trust bonus. On the same benchmark during sand 0.7.0 development (still LanceDB and `all-MiniLM-L6-v2`), removing the access-frequency factor raised R@1 from 48.0% to 51.0%, and removing the trust bonus raised it to 52.0%.
 - sand merges only notes with the same normalized text and links similar ones, so the consolidation numbers do not apply to it.

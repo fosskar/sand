@@ -46,7 +46,8 @@ cargo bench
 ## Architecture
 
 See [AGENTS.md](./AGENTS.md) for a detailed architecture overview including:
-- Single-file SQLite design (vectors, FTS5, graph, consolidation queue, project IDs)
+- Single-file SQLite design (vectors, FTS5, graph, consolidation queue)
+- Optional HTTP + Streamable MCP server (`sand serve`) and `RemoteBackend`
 - MCP server structure
 - Data flow and key design decisions
 
