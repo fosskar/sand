@@ -56,25 +56,15 @@ The crates.io package `sediment-mcp` and the Homebrew formula `rendro/tap/sedime
 
 ## Setup
 
-Add `sand` to your MCP client configuration:
-
-### Claude Desktop
-
-Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "sand": {
-      "command": "sand"
-    }
-  }
-}
-```
+Add `sand` to your agent harness (all configs below work both for local SQLite and, when `SAND_URL` is exported, against `sand serve`):
 
 ### Claude Code
 
-Add to `~/.claude/settings.json` (or run `claude mcp add --scope user sand -- sand`):
+```bash
+claude mcp add --scope user sand -- sand
+```
+
+Or in `~/.claude.json`:
 
 ```json
 {
@@ -86,70 +76,44 @@ Add to `~/.claude/settings.json` (or run `claude mcp add --scope user sand -- sa
 }
 ```
 
-### Cursor
+### Codex
 
-Add to `.cursor/mcp.json` in your project:
+```bash
+codex mcp add sand -- sand
+```
+
+Or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.sand]
+command = "sand"
+```
+
+### pi / omp
+
+Add to `~/.pi/agent/mcp.json` (`"exposure": "direct"` keeps the 4 tools directly visible when codemode is enabled) or `~/.omp/agent/mcp.json`:
 
 ```json
 {
   "mcpServers": {
-    "sand": {
-      "command": "sand"
-    }
-  }
-}
-```
-
-### VS Code (Copilot)
-
-Add to `.vscode/mcp.json` in your project:
-
-```json
-{
-  "servers": {
-    "sand": {
-      "command": "sand"
-    }
-  }
-}
-```
-
-### Windsurf
-
-Add to `~/.codeium/windsurf/mcp_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "sand": {
-      "command": "sand"
-    }
-  }
-}
-```
-
-### JetBrains IDEs
-
-Go to **Settings > Tools > AI Assistant > MCP Servers**, click **+**, and add:
-
-```json
-{
-  "sand": {
-    "command": "sand"
-  }
-}
-```
-
-### Zed
-
-Add to `~/.zed/settings.json` on macOS or `~/.config/zed/settings.json` on Linux:
-
-```json
-{
-  "context_servers": {
     "sand": {
       "command": "sand",
-      "args": []
+      "exposure": "direct"
+    }
+  }
+}
+```
+
+### OpenCode
+
+Add to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "mcp": {
+    "sand": {
+      "type": "local",
+      "command": ["sand"]
     }
   }
 }
@@ -157,7 +121,7 @@ Add to `~/.zed/settings.json` on macOS or `~/.config/zed/settings.json` on Linux
 
 ### Remote MCP (Streamable HTTP, no local binary)
 
-For remote, web, or sandboxed MCP clients that cannot spawn a local `sand` binary, connect directly to a `sand serve` instance's `/mcp` endpoint (operates in global scope unless `?project=<git-root-commit>` is set on the URL):
+For remote or sandboxed MCP clients that cannot spawn a local `sand` binary, connect directly to a `sand serve` instance's `/mcp` endpoint (operates in global scope unless `?project=<git-root-commit>` is set on the URL):
 
 ```json
 {
@@ -173,7 +137,7 @@ For remote, web, or sandboxed MCP clients that cannot spawn a local `sand` binar
 }
 ```
 
-*(On workstations where `sand` is installed, keeping `"command": "sand"` with `SAND_URL` set in your environment is preferred so `sand` can still detect local git repository root commits and run `sand hook recall`.)*
+*(Where `sand` is installed locally, keeping `"command": "sand"` with `SAND_URL` set in your environment is preferred so `sand` can still detect local git repository root commits and run `sand hook recall`.)*
 
 ## Harness integration
 
