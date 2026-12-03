@@ -5,13 +5,17 @@
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use tracing_subscriber::{EnvFilter, fmt};
 
-use crate::backend::{Backend, LocalBackend, StoreRequest};
+use crate::backend::{
+    AnyBackend, Backend, LocalBackend, RemoteBackend, StoreRequest, resolve_client_token,
+};
+use crate::server::{AuthConfig, DEFAULT_LISTEN, ServerHandle};
 
 #[derive(Parser)]
 #[command(name = "sand", bin_name = "sand")]
@@ -19,9 +23,14 @@ use crate::backend::{Backend, LocalBackend, StoreRequest};
 #[command(version)]
 #[command(after_long_help = "\
 Environment variables:
-  SAND_DB              Override SQLite database path (default: ~/.sand/sand.db).
+  SAND_DB              Override local SQLite database path (default: ~/.sand/sand.db).
                        Useful for ephemeral/isolated storage:
                          SAND_DB=/tmp/task-xyz.db sand store \"...\"
+  SAND_URL             Connect to a remote `sand serve` instance instead of local SQLite
+                       (e.g. https://sand.example.com or http://127.0.0.1:7263).
+  SAND_TOKEN           Bearer token for `sand serve` (server and client).
+  SAND_TOKEN_FILE      Path to a file containing the bearer token (server and client).
+  SAND_LISTEN          Default listen address for `sand serve` (default: 127.0.0.1:7263).
   SAND_EMBEDDING_MODEL Override embedding model (default: mdbr-leaf-ir; changing models
                        automatically re-embeds sand.db in place).
                        Options: mdbr-leaf-ir, all-MiniLM-L6-v2, snowflake-arctic-embed-xs,
@@ -30,8 +39,12 @@ Environment variables:
 ")]
 struct Cli {
     /// SQLite database path [default: SAND_DB or ~/.sand/sand.db]
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "url")]
     db: Option<PathBuf>,
+
+    /// Remote `sand serve` URL [default: SAND_URL]
+    #[arg(long, global = true, conflicts_with = "db")]
+    url: Option<String>,
 
     /// Enable verbose output
     #[arg(short, long, global = true)]
@@ -47,6 +60,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run centralized HTTP memory server (/v1/* JSON API + /mcp Streamable HTTP)
+    Serve {
+        /// Address and port to listen on [default: SAND_LISTEN or 127.0.0.1:7263]
+        #[arg(short, long)]
+        listen: Option<String>,
+
+        /// Path to a file containing the bearer token [default: SAND_TOKEN_FILE]
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+
+        /// Disable authentication even when listening on a non-loopback address
+        #[arg(long, conflicts_with = "token_file")]
+        no_auth: bool,
+    },
+
     /// Show database statistics (item count, chunk count, file size)
     Stats,
 
@@ -56,9 +84,9 @@ enum Commands {
         #[arg(short, long, default_value = "20")]
         limit: usize,
 
-        /// Scope: "project" (default), "global", or "all"
-        #[arg(short, long, default_value = "project")]
-        scope: String,
+        /// Scope: "project" (default in git repo), "global" (default outside git), or "all"
+        #[arg(short, long)]
+        scope: Option<String>,
     },
 
     /// Store content for later retrieval
@@ -91,10 +119,10 @@ enum Commands {
         id: String,
     },
 
-    /// Export all items, graph edges, and project mappings as JSONL to stdout
+    /// Export all items and graph edges as JSONL to stdout
     Export,
 
-    /// Import items (re-embedding with the active model), graph edges, and projects from JSONL
+    /// Import items (re-embedding with the active model) and graph edges from JSONL
     Import {
         /// Path to a JSONL file (use "-" to read from stdin)
         file: String,
@@ -132,9 +160,10 @@ enum Hook {
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
+    let is_long_running = matches!(cli.command, None | Some(Commands::Serve { .. }));
     let filter = if cli.verbose {
         EnvFilter::new("sand=debug")
-    } else if cli.command.is_none() {
+    } else if is_long_running {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("sand=info"))
     } else {
         EnvFilter::new("sand=warn")
@@ -148,122 +177,254 @@ pub fn run() -> Result<()> {
         .init();
 
     match cli.command {
-        None => run_mcp_server(cli.db),
-        Some(Commands::Stats) => run_stats(cli.db, cli.json),
-        Some(Commands::List { limit, scope }) => run_list(cli.db, limit, &scope, cli.json),
+        None => run_mcp_server(cli.db, cli.url),
+        Some(Commands::Serve {
+            listen,
+            token_file,
+            no_auth,
+        }) => run_serve(cli.db, cli.url, listen, token_file, no_auth),
+        Some(Commands::Stats) => run_stats(cli.db, cli.url, cli.json),
+        Some(Commands::List { limit, scope }) => {
+            run_list(cli.db, cli.url, limit, scope.as_deref(), cli.json)
+        }
         Some(Commands::Store {
             content,
             scope,
             replace,
-        }) => run_store(cli.db, &content, &scope, replace, cli.json),
-        Some(Commands::Recall { query, limit }) => run_recall(cli.db, &query, limit, cli.json),
-        Some(Commands::Forget { id }) => run_forget(cli.db, &id, cli.json),
-        Some(Commands::Export) => run_export(cli.db),
-        Some(Commands::Import { file }) => run_import(cli.db, &file, cli.json),
+        }) => run_store(cli.db, cli.url, &content, &scope, replace, cli.json),
+        Some(Commands::Recall { query, limit }) => {
+            run_recall(cli.db, cli.url, &query, limit, cli.json)
+        }
+        Some(Commands::Forget { id }) => run_forget(cli.db, cli.url, &id, cli.json),
+        Some(Commands::Export) => run_export(cli.db, cli.url),
+        Some(Commands::Import { file }) => run_import(cli.db, cli.url, &file, cli.json),
         Some(Commands::Hook(Hook::Recall {
             min_similarity,
             limit,
             max_tries,
-        })) => run_hook_recall(cli.db, min_similarity, limit, max_tries),
+        })) => run_hook_recall(cli.db, cli.url, min_similarity, limit, max_tries),
     }
+}
+
+#[derive(Debug, Clone)]
+enum StoreTarget {
+    Local(PathBuf),
+    Remote(String),
 }
 
 /// Shared context for CLI commands and MCP server startup.
 struct ResolvedContext {
-    db_path: PathBuf,
+    target: StoreTarget,
     project: Option<crate::Project>,
 }
 
 impl ResolvedContext {
-    fn resolve(db_override: Option<PathBuf>) -> Self {
-        let mut db_path = db_override.unwrap_or_else(crate::central_db_path);
-        if db_path.is_dir() && !db_path.join("items.lance").exists() {
-            db_path = db_path.join("sand.db");
-        }
-
-        let project = if db_path.is_dir() {
-            None
+    /// Precedence: `--url` > `--db` > `SAND_DB` > `SAND_URL` > `~/.sand/sand.db`.
+    fn resolve(db_override: Option<PathBuf>, url_override: Option<String>) -> Self {
+        let target = if let Some(url) = url_override.filter(|u| !u.trim().is_empty()) {
+            StoreTarget::Remote(url.trim().to_string())
+        } else if let Some(db_path) = db_override {
+            StoreTarget::Local(normalize_db_path(db_path))
+        } else if let Ok(env_db) = std::env::var("SAND_DB")
+            && !env_db.trim().is_empty()
+        {
+            StoreTarget::Local(normalize_db_path(PathBuf::from(env_db)))
+        } else if let Ok(env_url) = std::env::var("SAND_URL")
+            && !env_url.trim().is_empty()
+        {
+            StoreTarget::Remote(env_url.trim().to_string())
         } else {
-            std::env::current_dir()
-                .ok()
-                .and_then(|cwd| crate::resolve_project(&cwd, &db_path).ok())
+            StoreTarget::Local(normalize_db_path(crate::central_db_path()))
         };
 
-        let ctx = Self { db_path, project };
-        ctx.maybe_migrate_project();
-        ctx
+        let project = match &target {
+            StoreTarget::Local(p) if p.is_dir() => None,
+            _ => std::env::current_dir()
+                .ok()
+                .and_then(|cwd| crate::resolve_project(&cwd).ok().flatten()),
+        };
+
+        Self { target, project }
     }
 
     fn project_id(&self) -> Option<String> {
         self.project.as_ref().map(|p| p.id.clone())
     }
 
-    fn backend(&self) -> LocalBackend {
-        LocalBackend::new(self.db_path.clone(), self.project_id())
+    fn backend(&self) -> Result<AnyBackend> {
+        match &self.target {
+            StoreTarget::Local(db_path) => Ok(AnyBackend::Local(Box::new(LocalBackend::new(
+                db_path.clone(),
+                self.project_id(),
+            )))),
+            StoreTarget::Remote(url) => {
+                let token = resolve_client_token()?;
+                Ok(AnyBackend::Remote(RemoteBackend::new(
+                    url.clone(),
+                    self.project_id(),
+                    token,
+                )))
+            }
+        }
     }
 
-    /// Migrate items + graph nodes when a non-git folder becomes a git repository.
-    /// Clears the migration marker ONLY if migration succeeds.
-    fn maybe_migrate_project(&self) {
-        let Some(ref project) = self.project else {
-            return;
-        };
-        let Some(ref old_id) = project.migrate_from else {
-            return;
-        };
-        if !self.db_path.exists() {
-            return;
-        }
-        let new_id = &project.id;
-        tracing::info!("Migrating project ID: {} -> {}", old_id, new_id);
-        match self.backend().migrate_project(old_id, new_id) {
-            Ok(()) => {
-                if let Err(e) = crate::finish_project_migration(&self.db_path, old_id, new_id) {
-                    tracing::warn!("Failed to clear migration marker: {}", e);
-                }
+    fn backend_without_project(&self) -> Result<AnyBackend> {
+        match &self.target {
+            StoreTarget::Local(db_path) => Ok(AnyBackend::Local(Box::new(LocalBackend::new(
+                db_path.clone(),
+                None,
+            )))),
+            StoreTarget::Remote(url) => {
+                let token = resolve_client_token()?;
+                Ok(AnyBackend::Remote(RemoteBackend::new(
+                    url.clone(),
+                    None,
+                    token,
+                )))
             }
-            Err(e) => {
-                tracing::warn!("Project migration deferred due to error: {}", e);
+        }
+    }
+
+    fn hook_backend(&self) -> Result<AnyBackend> {
+        match &self.target {
+            StoreTarget::Local(db_path) => Ok(AnyBackend::Local(Box::new(LocalBackend::new(
+                db_path.clone(),
+                self.project_id(),
+            )))),
+            StoreTarget::Remote(url) => {
+                let token = resolve_client_token()?;
+                Ok(AnyBackend::Remote(RemoteBackend::with_timeouts(
+                    url.clone(),
+                    self.project_id(),
+                    token,
+                    Duration::from_millis(1500),
+                    Duration::from_millis(2000),
+                )))
             }
         }
     }
 }
 
-/// Run the MCP server (default behavior).
-fn run_mcp_server(db_override: Option<PathBuf>) -> Result<()> {
-    let ctx = ResolvedContext::resolve(db_override);
+fn normalize_db_path(db_path: PathBuf) -> PathBuf {
+    if db_path.is_dir() && !db_path.join("items.lance").exists() {
+        db_path.join("sand.db")
+    } else {
+        db_path
+    }
+}
+
+/// Run the stdio MCP server (default behavior).
+fn run_mcp_server(db_override: Option<PathBuf>, url_override: Option<String>) -> Result<()> {
+    let ctx = ResolvedContext::resolve(db_override, url_override);
 
     tracing::info!("Starting sand MCP server");
-    tracing::info!("Database: {:?}", ctx.db_path);
-
     if let Some(ref project) = ctx.project {
         tracing::info!("Project: {:?}", project.root);
         tracing::info!("Project ID: {}", project.id);
     }
 
+    match &ctx.target {
+        StoreTarget::Local(db_path) => {
+            tracing::info!("Database: {:?}", db_path);
+            tracing::info!("Loading embedder model...");
+            let embedder = Arc::new(crate::Embedder::new().context("Failed to load embedder")?);
+            tracing::info!("Embedder loaded successfully ({})", embedder.model().name());
+            let backend =
+                LocalBackend::new(db_path.clone(), ctx.project_id()).with_background_work(embedder);
+            crate::mcp::run(backend)?;
+        }
+        StoreTarget::Remote(url) => {
+            tracing::info!("Remote server: {}", url);
+            let token = resolve_client_token()?;
+            let backend = RemoteBackend::new(url.clone(), ctx.project_id(), token);
+            crate::mcp::run(backend)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Run the HTTP server (`sand serve`).
+fn run_serve(
+    db_override: Option<PathBuf>,
+    url_override: Option<String>,
+    listen: Option<String>,
+    token_file: Option<PathBuf>,
+    no_auth: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        url_override.is_none(),
+        "--url cannot be used with `sand serve`; use --db or SAND_DB to choose the server database"
+    );
+
+    let db_path = normalize_db_path(db_override.unwrap_or_else(crate::central_db_path));
+    let listen = listen
+        .or_else(|| {
+            std::env::var("SAND_LISTEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+
+    let token_file = token_file.or_else(|| {
+        std::env::var("SAND_TOKEN_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let token = std::env::var("SAND_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let auth = AuthConfig {
+        token_file,
+        token,
+        no_auth,
+    };
+
+    tracing::info!("Starting sand HTTP server");
+    tracing::info!("Database: {:?}", db_path);
     tracing::info!("Loading embedder model...");
     let embedder = Arc::new(crate::Embedder::new().context("Failed to load embedder")?);
     tracing::info!("Embedder loaded successfully ({})", embedder.model().name());
 
-    crate::mcp::run(ctx.backend().with_background_work(embedder))?;
+    // Ensure schema + active model metadata (and any model migration) are ready before serving.
+    {
+        let mut db = crate::Database::open(&db_path, None).context("Failed to open database")?;
+        db.ensure_model(&embedder)
+            .context("Failed to prepare database model")?;
+    }
+
+    let backend = LocalBackend::new(db_path, None).with_background_work(embedder);
+    let handle = ServerHandle::start(&listen, backend, &auth)?;
+    tracing::info!(
+        "Listening on http://{} (MCP: http://{}/mcp, auth: {})",
+        handle.addr(),
+        handle.addr(),
+        if handle.has_auth() { "bearer" } else { "none" }
+    );
+    handle.wait();
     Ok(())
 }
 
-/// Show database statistics (runs in <1ms without loading Embedder).
-fn run_stats(db_override: Option<PathBuf>, output_json: bool) -> Result<()> {
-    let db_path = db_override.unwrap_or_else(crate::central_db_path);
-    let db_path = if db_path.is_dir() && !db_path.join("items.lance").exists() {
-        db_path.join("sand.db")
-    } else {
-        db_path
-    };
+/// Show database statistics (runs in <1ms locally without loading Embedder).
+fn run_stats(
+    db_override: Option<PathBuf>,
+    url_override: Option<String>,
+    output_json: bool,
+) -> Result<()> {
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    let backend = ctx.backend_without_project()?;
+    let target = backend.target_description();
+    let stats = backend.stats()?;
 
-    if !db_path.exists() {
+    if !stats.exists {
         if output_json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "database": db_path.display().to_string(),
+                    "database": target,
                     "exists": false,
                     "items": 0,
                     "chunks": 0,
@@ -271,33 +432,30 @@ fn run_stats(db_override: Option<PathBuf>, output_json: bool) -> Result<()> {
                 }))?
             );
         } else {
-            println!("Database: {}", db_path.display());
+            println!("Database: {}", target);
             println!("\nDatabase does not exist yet.");
             println!("It will be created when you first store an item.");
         }
         return Ok(());
     }
 
-    let stats = LocalBackend::new(db_path.clone(), None).stats()?;
-    let size_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-
     if output_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "database": db_path.display().to_string(),
+                "database": target,
                 "exists": true,
                 "items": stats.item_count,
                 "chunks": stats.chunk_count,
-                "size_bytes": size_bytes,
+                "size_bytes": stats.size_bytes,
             }))?
         );
     } else {
-        println!("Database: {}", db_path.display());
+        println!("Database: {}", target);
         println!("\nStatistics:");
         println!("  Items:  {}", stats.item_count);
         println!("  Chunks: {}", stats.chunk_count);
-        println!("  Size:   {}", format_bytes(size_bytes));
+        println!("  Size:   {}", format_bytes(stats.size_bytes));
     }
 
     Ok(())
@@ -306,26 +464,25 @@ fn run_stats(db_override: Option<PathBuf>, output_json: bool) -> Result<()> {
 /// List stored items.
 fn run_list(
     db_override: Option<PathBuf>,
+    url_override: Option<String>,
     limit: usize,
-    scope: &str,
+    scope: Option<&str>,
     output_json: bool,
 ) -> Result<()> {
-    let scope = scope
-        .parse::<crate::ListScope>()
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    let default_scope = if ctx.project_id().is_some() {
+        crate::ListScope::Project
+    } else {
+        crate::ListScope::Global
+    };
+    let scope = match scope {
+        Some(s) => s
+            .parse::<crate::ListScope>()
+            .map_err(|e| anyhow::anyhow!(e))?,
+        None => default_scope,
+    };
 
-    let raw_path = db_override.clone().unwrap_or_else(crate::central_db_path);
-    if !raw_path.exists() {
-        if output_json {
-            println!("{}", json!({"count": 0, "items": []}));
-        } else {
-            println!("Database does not exist yet.");
-        }
-        return Ok(());
-    }
-
-    let ctx = ResolvedContext::resolve(db_override);
-    let items = ctx.backend().list(limit, scope)?;
+    let items = ctx.backend()?.list(limit, scope)?;
 
     if output_json {
         let formatted: Vec<serde_json::Value> = items
@@ -389,6 +546,7 @@ fn run_list(
 /// Store content.
 fn run_store(
     db_override: Option<PathBuf>,
+    url_override: Option<String>,
     content: &str,
     scope: &str,
     replace: Option<String>,
@@ -410,8 +568,8 @@ fn run_store(
         .parse::<crate::StoreScope>()
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let ctx = ResolvedContext::resolve(db_override);
-    let stored = ctx.backend().store(StoreRequest {
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    let stored = ctx.backend()?.store(StoreRequest {
         content,
         scope,
         replace_id: replace,
@@ -422,7 +580,7 @@ fn run_store(
         let mut result = json!({
             "success": true,
             "id": stored.id,
-            "scope": scope.to_string(),
+            "scope": stored.scope.to_string(),
         });
 
         if let Some(ref old_id) = stored.replaced_id {
@@ -453,7 +611,7 @@ fn run_store(
         };
         println!("{}", header);
         println!("  ID:    {}", stored.id);
-        println!("  Scope: {}", scope);
+        println!("  Scope: {}", stored.scope);
 
         if !stored.potential_conflicts.is_empty() {
             println!("\n  Potential conflicts:");
@@ -476,23 +634,14 @@ fn run_store(
 /// Search stored content.
 fn run_recall(
     db_override: Option<PathBuf>,
+    url_override: Option<String>,
     query: &str,
     limit: usize,
     output_json: bool,
 ) -> Result<()> {
-    let raw_path = db_override.clone().unwrap_or_else(crate::central_db_path);
-    if !raw_path.exists() {
-        if output_json {
-            println!("{}", json!({"count": 0, "results": []}));
-        } else {
-            println!("No items found matching your query.");
-        }
-        return Ok(());
-    }
-
-    let ctx = ResolvedContext::resolve(db_override);
+    let ctx = ResolvedContext::resolve(db_override, url_override);
     let current_pid = ctx.project_id();
-    let recalled = ctx.backend().recall(query, limit)?;
+    let recalled = ctx.backend()?.recall(query, limit)?;
     let recall_result = &recalled.result;
 
     if output_json {
@@ -619,22 +768,25 @@ fn run_recall(
     Ok(())
 }
 
-/// Export all memories, graph edges, and project mappings as JSONL to stdout.
-fn run_export(db_override: Option<PathBuf>) -> Result<()> {
-    let db_path = db_override.unwrap_or_else(crate::central_db_path);
-    if !db_path.exists() {
-        return Ok(());
-    }
+/// Export all memories and graph edges as JSONL to stdout.
+fn run_export(db_override: Option<PathBuf>, url_override: Option<String>) -> Result<()> {
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    let backend = ctx.backend_without_project()?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    LocalBackend::new(db_path, None).export(&mut out)?;
+    backend.export(&mut out)?;
     Ok(())
 }
 
-/// Import memories, graph edges, and project mappings from a JSONL file or stdin (`"-"`).
-fn run_import(db_override: Option<PathBuf>, file: &str, output_json: bool) -> Result<()> {
-    let db_path = db_override.unwrap_or_else(crate::central_db_path);
-    let backend = LocalBackend::new(db_path, None);
+/// Import memories and graph edges from a JSONL file or stdin (`"-"`).
+fn run_import(
+    db_override: Option<PathBuf>,
+    url_override: Option<String>,
+    file: &str,
+    output_json: bool,
+) -> Result<()> {
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    let backend = ctx.backend_without_project()?;
 
     let stats = if file == "-" {
         let stdin = std::io::stdin();
@@ -659,7 +811,6 @@ fn run_import(db_override: Option<PathBuf>, file: &str, output_json: bool) -> Re
             );
         }
         println!("  Edges:          {}", stats.edges_imported);
-        println!("  Projects:       {}", stats.projects_imported);
     }
 
     Ok(())
@@ -675,6 +826,7 @@ struct HookInput {
 /// Print memories matching the prompt for a `UserPromptSubmit` hook.
 fn run_hook_recall(
     db_override: Option<PathBuf>,
+    url_override: Option<String>,
     min_similarity: f32,
     limit: usize,
     max_tries: u32,
@@ -723,24 +875,41 @@ fn run_hook_recall(
         return Ok(());
     }
 
-    let raw_path = db_override.clone().unwrap_or_else(crate::central_db_path);
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    let current_pid = ctx.project_id();
+    let backend = match ctx.hook_backend() {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("sand hook recall skipped: {}", e);
+            return Ok(());
+        }
+    };
+    let is_remote = backend.is_remote();
+
+    let result = match backend.recall(&prompt, 2 * limit) {
+        Ok(recalled) => recalled.result,
+        Err(e) if is_remote => {
+            // Degrade gracefully when the remote server is unreachable (e.g. offline laptop).
+            tracing::warn!("sand hook recall skipped (remote unreachable): {}", e);
+            let _ = std::fs::create_dir_all(&marker_dir);
+            let _ = std::fs::write(&marker, format!("{}\n", tries + 1));
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+
     let mut found = Vec::new();
-    if raw_path.exists() {
-        let ctx = ResolvedContext::resolve(db_override);
-        let current_pid = ctx.project_id();
-        let result = ctx.backend().recall(&prompt, 2 * limit)?.result;
-        for r in result.results {
-            let similarity = result
-                .raw_similarities
-                .get(&r.id)
-                .copied()
-                .unwrap_or(r.similarity);
-            if similarity >= min_similarity && found.len() < limit {
-                let other_project =
-                    current_pid.is_some() && r.project_id.is_some() && r.project_id != current_pid;
-                let other_project = if other_project { " other project" } else { "" };
-                found.push(format!("- [id={}{}] {}\n", r.id, other_project, r.content));
-            }
+    for r in result.results {
+        let similarity = result
+            .raw_similarities
+            .get(&r.id)
+            .copied()
+            .unwrap_or(r.similarity);
+        if similarity >= min_similarity && found.len() < limit {
+            let other_project =
+                current_pid.is_some() && r.project_id.is_some() && r.project_id != current_pid;
+            let other_project = if other_project { " other project" } else { "" };
+            found.push(format!("- [id={}{}] {}\n", r.id, other_project, r.content));
         }
     }
 
@@ -764,14 +933,14 @@ fn run_hook_recall(
 }
 
 /// Delete a stored item.
-fn run_forget(db_override: Option<PathBuf>, id: &str, output_json: bool) -> Result<()> {
-    let raw_path = db_override.clone().unwrap_or_else(crate::central_db_path);
-    if !raw_path.exists() {
-        anyhow::bail!("Database does not exist yet.");
-    }
-
-    let ctx = ResolvedContext::resolve(db_override);
-    ctx.backend().forget(id)?;
+fn run_forget(
+    db_override: Option<PathBuf>,
+    url_override: Option<String>,
+    id: &str,
+    output_json: bool,
+) -> Result<()> {
+    let ctx = ResolvedContext::resolve(db_override, url_override);
+    ctx.backend()?.forget(id)?;
 
     if output_json {
         println!(
@@ -798,7 +967,7 @@ fn format_bytes(bytes: u64) -> String {
     } else if bytes >= MB {
         format!("{:.2} MB", bytes as f64 / MB as f64)
     } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
+        format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
     }

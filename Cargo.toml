@@ -1,6 +1,6 @@
 [package]
 name = "sand"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 repository = "https://github.com/fosskar/sand"
 homepage = "https://github.com/fosskar/sand"
@@ -30,6 +30,7 @@ candle-nn = "0.11"
 candle-transformers = "0.11"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+tiny_http = "0.12"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

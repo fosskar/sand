@@ -10,10 +10,10 @@
 //! - **Project-aware** - Scoped memories with automatic project detection
 //! - **Auto-chunking** - Long content is automatically chunked with contextual embeddings
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use uuid::Uuid;
 
 pub mod backend;
 pub mod chunker;
@@ -25,13 +25,15 @@ pub mod error;
 pub mod graph;
 pub mod item;
 pub mod mcp;
+pub mod server;
 
 pub use db::Database;
 pub use embedder::Embedder;
 pub use error::{Result, SandError};
 
 /// Scope for storing items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StoreScope {
     /// Store in project-local scope (with project_id)
     #[default]
@@ -65,7 +67,8 @@ impl std::fmt::Display for StoreScope {
 }
 
 /// Scope for listing items (recall always searches all with project scoping).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ListScope {
     /// List only project-local items
     #[default]
@@ -192,111 +195,30 @@ pub fn derive_git_root_commit(project_root: &Path) -> std::io::Result<Option<Str
     }
 }
 
-/// The project a working directory belongs to.
+/// The git repository a working directory belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
-    /// Directory the ID belongs to
+    /// Root directory of the repository
     pub root: PathBuf,
+    /// Initial (root) commit hash of the repository
     pub id: String,
-    /// UUID of a directory that became a git repository; its items still have to move to `id`
-    pub migrate_from: Option<String>,
 }
 
-/// Find the project of `dir`.
+/// Find the git project of `dir`.
 ///
-/// In a git repository the ID is the root commit and nothing is stored. Elsewhere it is a UUID
-/// in the `projects` table of `db_path`, owned by the nearest ancestor that has one.
-pub fn resolve_project(dir: &Path, db_path: &Path) -> Result<Project> {
+/// Inside a non-shallow git repository with at least one commit, returns its root directory and
+/// initial commit hash (with nothing written to disk). Outside git, returns `Ok(None)` so
+/// operations act in global scope.
+pub fn resolve_project(dir: &Path) -> std::io::Result<Option<Project>> {
     let dir = std::fs::canonicalize(dir)?;
-    let table = ProjectTable::open(db_path)?;
-
-    if let Some(id) = derive_git_root_commit(&dir)? {
-        let Some(git_root) = dir.ancestors().find(|d| d.join(".git").exists()) else {
-            return Ok(Project {
-                root: dir,
-                id,
-                migrate_from: None,
-            });
-        };
-        let mut migrate_from = None;
-        for level in dir.ancestors() {
-            if let Some(stored) = table.get(level)? {
-                if stored != id {
-                    migrate_from = Some(stored);
-                }
-                break;
-            }
-            if level == git_root {
-                break;
-            }
-        }
-        return Ok(Project {
-            root: git_root.to_path_buf(),
-            id,
-            migrate_from,
-        });
-    }
-
-    let mut root = dir.as_path();
-    for level in dir.ancestors() {
-        if let Some(id) = table.get(level)? {
-            return Ok(Project {
-                root: level.to_path_buf(),
-                id,
-                migrate_from: None,
-            });
-        }
-        if level.join(".git").exists() {
-            root = level;
-            break;
-        }
-    }
-    Ok(Project {
-        root: root.to_path_buf(),
-        id: table.insert(root, &Uuid::new_v4().to_string())?,
-        migrate_from: None,
-    })
-}
-
-/// Record that the items of `old_id` were moved to `new_id`.
-pub fn finish_project_migration(db_path: &Path, old_id: &str, new_id: &str) -> Result<()> {
-    ProjectTable::open(db_path)?
-        .conn
-        .execute(
-            "UPDATE projects SET project_id = ?1 WHERE project_id = ?2",
-            rusqlite::params![new_id, old_id],
-        )
-        .map_err(|e| SandError::Database(format!("Failed to update project ids: {}", e)))?;
-    Ok(())
-}
-
-/// Export all rows from the `projects` table as `(path, project_id, created_at)`.
-pub fn export_projects(db_path: &Path) -> Result<Vec<(String, String, i64)>> {
-    let table = ProjectTable::open(db_path)?;
-    let mut stmt = table
-        .conn
-        .prepare("SELECT path, project_id, created_at FROM projects ORDER BY path ASC")
-        .map_err(|e| SandError::Database(format!("Failed to export projects: {}", e)))?;
-    let rows = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .map_err(|e| SandError::Database(format!("Failed to export projects: {}", e)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| SandError::Database(format!("Failed to read project: {}", e)))?);
-    }
-    Ok(out)
-}
-
-/// Import a single project mapping (idempotent via `INSERT OR IGNORE`).
-pub fn import_project(db_path: &Path, path: &str, project_id: &str, created_at: i64) -> Result<()> {
-    ProjectTable::open(db_path)?
-        .conn
-        .execute(
-            "INSERT OR IGNORE INTO projects (path, project_id, created_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![path, project_id, created_at],
-        )
-        .map_err(|e| SandError::Database(format!("Failed to import project: {}", e)))?;
-    Ok(())
+    let Some(id) = derive_git_root_commit(&dir)? else {
+        return Ok(None);
+    };
+    let root = dir
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .map_or_else(|| dir.clone(), Path::to_path_buf);
+    Ok(Some(Project { root, id }))
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -307,54 +229,15 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Project IDs of directories outside git, stored in `sand.db`.
-struct ProjectTable {
-    conn: rusqlite::Connection,
-}
-
-impl ProjectTable {
-    fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = rusqlite::Connection::open(db_path)
-            .map_err(|e| SandError::Database(format!("Failed to open project table: {}", e)))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
-             CREATE TABLE IF NOT EXISTS projects (
-                 path TEXT PRIMARY KEY,
-                 project_id TEXT NOT NULL,
-                 created_at INTEGER NOT NULL
-             );",
-        )
-        .map_err(|e| SandError::Database(format!("Failed to create projects table: {}", e)))?;
-        Ok(Self { conn })
+/// Constant-time equality comparison via fixed-size SHA-256 digests (avoids timing & length leaks).
+pub(crate) fn sha256_ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (&x, &y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
     }
-
-    fn get(&self, path: &Path) -> Result<Option<String>> {
-        use rusqlite::OptionalExtension;
-        self.conn
-            .query_row(
-                "SELECT project_id FROM projects WHERE path = ?1",
-                [path.to_string_lossy()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| SandError::Database(format!("Failed to read project id: {}", e)))
-    }
-
-    /// Store `id` for `path` unless a concurrent process stored one first; return the stored id.
-    fn insert(&self, path: &Path, id: &str) -> Result<String> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO projects (path, project_id, created_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![path.to_string_lossy(), id, chrono::Utc::now().timestamp()],
-            )
-            .map_err(|e| SandError::Database(format!("Failed to store project id: {}", e)))?;
-        Ok(self.get(path)?.unwrap_or_else(|| id.to_string()))
-    }
+    diff == 0
 }
 
 /// Apply similarity boosting based on project context.
@@ -387,24 +270,20 @@ mod tests {
     }
 
     #[test]
-    fn test_project_id_outside_git_is_stable_without_marker() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("sand.db");
-        let dir = tmp.path().join("p");
-        std::fs::create_dir(&dir).unwrap();
-        let first = resolve_project(&dir, &db).unwrap();
-        assert_eq!(resolve_project(&dir, &db).unwrap(), first);
-        assert!(!dir.join(".sand").exists());
+    fn test_sha256_ct_eq() {
+        assert!(sha256_ct_eq(b"secret-token", b"secret-token"));
+        assert!(!sha256_ct_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!sha256_ct_eq(b"secret-token", b"short"));
     }
 
     #[test]
-    fn test_subdirectory_resolves_to_parent_project() {
+    fn test_non_git_directory_resolves_to_global() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("sand.db");
         let dir = tmp.path().join("p");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let parent = resolve_project(&dir, &db).unwrap();
-        assert_eq!(resolve_project(&dir.join("sub"), &db).unwrap(), parent);
+        assert_eq!(resolve_project(&dir).unwrap(), None);
+        assert_eq!(resolve_project(&dir.join("sub")).unwrap(), None);
+        assert!(!dir.join(".sand").exists());
     }
 
     #[test]
@@ -450,43 +329,24 @@ mod tests {
 
     #[test]
     #[ignore] // requires git
-    fn test_project_id_from_git_root_commit_stores_nothing() {
+    fn test_project_id_from_git_root_commit_and_subdir() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("sand.db");
         let dir = tmp.path().join("repo");
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
         git_repo(&dir);
-        let project = resolve_project(&dir, &db).unwrap();
+        let project = resolve_project(&dir).unwrap().unwrap();
         let id = derive_git_root_commit(&dir).unwrap().unwrap();
         assert_eq!(id.len(), 40);
         assert_eq!(project.id, id);
-        let rows: i64 = ProjectTable::open(&db)
-            .unwrap()
-            .conn
-            .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(rows, 0);
+        assert_eq!(
+            resolve_project(&dir.join("sub")).unwrap().as_ref(),
+            Some(&project)
+        );
     }
 
     #[test]
     #[ignore] // requires git
-    fn test_project_id_migration_uuid_to_git() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let db = tmp.path().join("sand.db");
-        let dir = tmp.path().join("repo");
-        std::fs::create_dir(&dir).unwrap();
-        let old = resolve_project(&dir, &db).unwrap().id;
-        git_repo(&dir);
-
-        let project = resolve_project(&dir, &db).unwrap();
-        assert_eq!(project.migrate_from.as_deref(), Some(old.as_str()));
-        finish_project_migration(&db, &old, &project.id).unwrap();
-        assert_eq!(resolve_project(&dir, &db).unwrap().migrate_from, None);
-    }
-
-    #[test]
-    #[ignore] // requires git
-    fn test_shallow_clone_falls_back_to_uuid() {
+    fn test_shallow_clone_falls_back_to_global() {
         let tmp = tempfile::TempDir::new().unwrap();
         let origin_dir = tmp.path().join("origin");
         std::fs::create_dir(&origin_dir).unwrap();
@@ -503,7 +363,7 @@ mod tests {
         );
 
         assert!(
-            derive_git_root_commit(&tmp.path().join("shallow"))
+            resolve_project(&tmp.path().join("shallow"))
                 .unwrap()
                 .is_none()
         );

@@ -153,13 +153,17 @@ pub fn execute_tool<B: Backend>(
     name: &str,
     args: Option<Value>,
 ) -> CallToolResult {
+    execute_tool_on(&ctx.backend, name, args)
+}
+
+pub fn execute_tool_on(backend: &impl Backend, name: &str, args: Option<Value>) -> CallToolResult {
     // SQLite busy_timeout=5000 handles lock contention natively at the C level;
     // we do not wrap tool calls in application-level retries so `store` stays strictly once.
     match name {
-        "store" => execute_store(&ctx.backend, args),
-        "recall" => execute_recall(&ctx.backend, args),
-        "list" => execute_list(&ctx.backend, args),
-        "forget" => execute_forget(&ctx.backend, args),
+        "store" => execute_store(backend, args),
+        "recall" => execute_recall(backend, args),
+        "list" => execute_list(backend, args),
+        "forget" => execute_forget(backend, args),
         _ => CallToolResult::error(format!("Unknown tool: {}", name)),
     }
 }
@@ -214,8 +218,10 @@ fn execute_store(backend: &impl Backend, args: Option<Value>) -> CallToolResult 
     match backend.store(request) {
         Ok(stored) => {
             let message = match stored.replaced_id {
-                Some(ref old_id) => format!("Stored in {} scope (replaced {})", scope, old_id),
-                None => format!("Stored in {} scope", scope),
+                Some(ref old_id) => {
+                    format!("Stored in {} scope (replaced {})", stored.scope, old_id)
+                }
+                None => format!("Stored in {} scope", stored.scope),
             };
 
             let mut result = json!({
@@ -358,13 +364,19 @@ fn execute_list(backend: &impl Backend, args: Option<Value>) -> CallToolResult {
 
     let limit = params.limit.unwrap_or(10).min(100);
 
+    let default_scope = if backend.project_id().is_some() {
+        ListScope::Project
+    } else {
+        ListScope::Global
+    };
+
     let scope = match params
         .scope
         .as_deref()
         .map(|s| s.parse::<ListScope>())
         .transpose()
     {
-        Ok(s) => s.unwrap_or(ListScope::Project),
+        Ok(s) => s.unwrap_or(default_scope),
         Err(e) => return CallToolResult::error(e),
     };
 

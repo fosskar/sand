@@ -6,4 +6,4 @@ mod protocol;
 mod server;
 pub mod tools;
 
-pub use server::run;
+pub use server::{HttpMcpOutcome, RateLimitState, handle_http_mcp_body, run};
