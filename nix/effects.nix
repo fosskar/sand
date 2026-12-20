@@ -31,8 +31,9 @@ in
 
   onSchedule.update-flake-inputs = {
     when = {
-      hour = 2;
-      minute = 30;
+      dayOfWeek = [ "Thu" ];
+      hour = 11;
+      minute = 0;
     };
     # nixbot mounts a pushable clone of the effect's commit at
     # $NIXBOT_EFFECT_CHECKOUT, which is also the working directory. the updater
